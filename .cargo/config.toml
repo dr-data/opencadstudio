@@ -1,4 +1,4 @@
-# getrandom 0.3 (pulled by ahash via acadrust) needs this cfg to select its
+# getrandom 0.3 (pulled by ahash via document) needs this cfg to select its
 # browser backend on wasm32-unknown-unknown, alongside its `wasm_js` feature
 # (enabled in Cargo.toml for the wasm target). Without it the web build fails
 # with "wasm32-unknown-unknown targets are not supported by default".
@@ -18,3 +18,32 @@ rustflags = [
     # WebAssembly stack while developing with `trunk serve`.
     '-Clink-arg=-zstack-size=4194304',
 ]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+    "-Clink-arg=-Wl,--stack,16777216",
+    "-Clink-arg=-Wl,--exclude-all-symbols",
+]
+
+# `crt-static` links the MSVC C runtime into the binaries, so they start on
+# a Windows install without the Visual C++ Redistributable (#3289).
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-Clink-arg=/STACK:16777216",
+    "-Ctarget-feature=+crt-static",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+    "-Ctarget-feature=+crt-static",
+]
+
+# Also sizes rustc's own threads: rustc 1.99 overflows the default 8 MB
+# compiling this crate in release on Windows/macOS.
+[env]
+RUST_MIN_STACK = "67108864"
+# UI tests render through iced_test, which picks wgpu by default. Several
+# test threads opening GPU devices at once crash the driver (SIGSEGV, about
+# every other parallel `cargo test` run); the software renderer is safe.
+ICED_TEST_BACKEND = "tiny-skia"
+

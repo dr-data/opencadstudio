@@ -30,18 +30,20 @@ fi
 [ -n "$DEVELOPER_ID" ] || { echo "No Developer ID identity found; set DEVELOPER_ID (or '-' for ad-hoc)." >&2; exit 1; }
 echo "==> Version $VERSION, signing as: $DEVELOPER_ID"
 
-echo "==> cargo build (app + thumbnailer staticlib)"
+echo "==> cargo build (app + thumbnailer staticlib + launcher)"
 cargo build --release --target "$TARGET"
 # The staticlib crate-type is only emitted when the crate is built as a
 # target (as a plain dependency cargo produces just the rlib).
 cargo build --release --target "$TARGET" -p dwg-thumbnailer
+# CFBundleExecutable (#1039) — see src/bin/ocs_launcher.rs.
+cargo build --release --target "$TARGET" --bin ocs_launcher
 
 echo "==> icons"
 rm -rf "$DIST" && mkdir -p "$DIST"
 ICONSET="$DIST/OpenCADStudio.iconset"
 mkdir -p "$ICONSET"
 for SIZE in 16 32 64 128 256 512 1024; do
-    rsvg-convert -w $SIZE -h $SIZE assets/logo.svg -o "$ICONSET/icon_${SIZE}x${SIZE}.png"
+    sips -z "$SIZE" "$SIZE" assets/app-icon.png --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
 done
 for BASE in 16 32 128 256 512; do
     cp "$ICONSET/icon_$((BASE * 2))x$((BASE * 2)).png" "$ICONSET/icon_${BASE}x${BASE}@2x.png"
@@ -82,38 +84,84 @@ echo "==> assemble .app"
 APP="$DIST/OpenCADStudio.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/PlugIns"
-cp "target/$TARGET/release/OpenCADStudio" "$APP/Contents/MacOS/OpenCADStudio"
-chmod +x "$APP/Contents/MacOS/OpenCADStudio"
+cp "target/$TARGET/release/ocs_launcher" "$APP/Contents/MacOS/OpenCADStudio"
+cp "target/$TARGET/release/OpenCADStudio" "$APP/Contents/MacOS/OpenCADStudio-App"
+chmod +x "$APP/Contents/MacOS/OpenCADStudio" "$APP/Contents/MacOS/OpenCADStudio-App"
 cp "$DIST/AppIcon.icns" "$DIST/DWG.icns" "$DIST/DXF.icns" "$APP/Contents/Resources/"
 cp -R "$EXT" "$APP/Contents/PlugIns/"
+bash plugins/opencad-python/tools/stage-bundled.sh \
+    "$APP/Contents/Resources/plugins/opencad.python" --target "$TARGET"
+if [ -d plugins/opencad-lisp-and-ide ]; then
+    bash plugins/opencad-lisp-and-ide/tools/stage-bundled.sh \
+        "$APP/Contents/Resources/plugins/opencad.lisp_and_ide" --target "$TARGET"
+fi
 sed "s/__VERSION__/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 
 echo "==> codesign"
 if [ "$DEVELOPER_ID" = "-" ]; then
-    # CI-parity ad-hoc signature; cannot be notarized.
-    codesign --force --deep --sign - --timestamp=none "$APP"
+    # Sign inside out so the extension retains its sandbox entitlement.
+    # Ad-hoc signing cannot be notarized.
+    codesign --force --sign - --timestamp=none \
+        "$APP/Contents/MacOS/OpenCADStudio-App"
+    codesign --force --sign - --timestamp=none \
+        "$APP/Contents/Resources/plugins/opencad.python/libopencad_python.dylib"
+    if [ -d "$APP/Contents/Resources/plugins/opencad.lisp_and_ide" ]; then
+        codesign --force --sign - --timestamp=none \
+            "$APP/Contents/Resources/plugins/opencad.lisp_and_ide/opencad.lisp_and_ide.dylib"
+        codesign --force --sign - --timestamp=none \
+            "$APP/Contents/Resources/plugins/opencad.lisp_and_ide/opencad_lisp_ide"
+    fi
+    codesign --force --sign - --timestamp=none \
+        --entitlements crates/dwg-thumbnailer/macos/entitlements.plist \
+        "$APP/Contents/PlugIns/DWGThumbnail.appex"
+    codesign --force --sign - --timestamp=none "$APP"
 else
-    # Inside-out: the appex first (sandbox entitlement is REQUIRED for a
-    # QuickLook extension to run), then the outer bundle. Hardened runtime
+    # Sign nested code before the outer bundle. The sandbox entitlement is
+    # required for the QuickLook extension. Use hardened runtime
     # and a secure timestamp on every layer for notarization.
+    codesign --force --timestamp --options runtime \
+        -s "$DEVELOPER_ID" "$APP/Contents/MacOS/OpenCADStudio-App"
+    codesign --force --timestamp --options runtime \
+        -s "$DEVELOPER_ID" \
+        "$APP/Contents/Resources/plugins/opencad.python/libopencad_python.dylib"
+    if [ -d "$APP/Contents/Resources/plugins/opencad.lisp_and_ide" ]; then
+        codesign --force --timestamp --options runtime \
+            -s "$DEVELOPER_ID" \
+            "$APP/Contents/Resources/plugins/opencad.lisp_and_ide/opencad.lisp_and_ide.dylib"
+        codesign --force --timestamp --options runtime \
+            -s "$DEVELOPER_ID" \
+            "$APP/Contents/Resources/plugins/opencad.lisp_and_ide/opencad_lisp_ide"
+    fi
     codesign --force --timestamp --options runtime \
         --entitlements crates/dwg-thumbnailer/macos/entitlements.plist \
         -s "$DEVELOPER_ID" "$APP/Contents/PlugIns/DWGThumbnail.appex"
     codesign --force --timestamp --options runtime \
         -s "$DEVELOPER_ID" "$APP"
 fi
-codesign --verify --strict --verbose=2 "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
+codesign -d --entitlements - --xml "$APP/Contents/PlugIns/DWGThumbnail.appex" \
+    | python3 -c 'import io, plistlib, sys; assert plistlib.load(io.BytesIO(sys.stdin.buffer.read())).get("com.apple.security.app-sandbox") is True'
 
 echo "==> dmg"
 DMG="$DIST/OpenCADStudio-v$VERSION-macos-arm64.dmg"
 rm -f "$DMG"
+
+# Stage the app next to the install-location shortcut (#769).
+STAGING="$DIST/dmg-staging"
+rm -rf "$STAGING"
+mkdir -p "$STAGING"
+cp -R "$APP" "$STAGING/"
+ln -s /Applications "$STAGING/Applications"
+
 for i in 1 2 3 4 5; do
-    if hdiutil create -volname "Open CAD Studio" -srcfolder "$APP" -ov -format UDZO "$DMG"; then
+    if hdiutil create -volname "Open CAD Studio" -srcfolder "$STAGING" -ov -format UDZO "$DMG"; then
         break
     fi
+    rm -f "$DMG"
     echo "hdiutil failed (attempt $i), retrying..." >&2
     sleep 3
 done
+rm -rf "$STAGING"
 [ -f "$DMG" ] || { echo "hdiutil failed permanently" >&2; exit 1; }
 
 if [ -n "${NOTARY_PROFILE:-}" ] && [ "$DEVELOPER_ID" != "-" ]; then

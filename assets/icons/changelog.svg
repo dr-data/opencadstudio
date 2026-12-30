@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="64" height="64" fill="none" stroke-linecap="round" stroke-linejoin="round">
-  <circle cx="12" cy="12" r="9" stroke="#e0e0e0" stroke-width="1.5"/>
-  <polyline points="12,7 12,12 15.5,15.5" stroke="#4cc9f0" stroke-width="1.5"/>
-  <path d="M5 4 A9 9 0 0 0 3 12" stroke="#4cc9f0" stroke-width="1.5"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><defs><mask id="m1" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16"><path d="M0 0H16V16H0Z" fill="#fff"/><path d="M8 8H15V15H8Z" fill="#000"/></mask></defs><g mask="url(#m1)"><path d="M9.5 1.5L3.5 1.5L3.5 14.5L12.5 14.5L12.5 4.5L9.5 1.5" fill="none" stroke="#ffffff"/><path d="M9.5 1.5L9.5 4.5L12.5 4.5" fill="none" stroke="#ffffff"/><path d="M5.5 6.5L8.5 6.5" fill="none" stroke="#ffffff"/><path d="M5.5 8.5L7.5 8.5" fill="none" stroke="#ffffff"/></g><path d="M14.5 11.5A3 3 0 1 1 8.5 11.5A3 3 0 1 1 14.5 11.5Z" fill="none" stroke="#4a9eff"/><path d="M11.5 10.5L11.5 11.5L12.5 11.5" fill="none" stroke="#4a9eff"/></svg>

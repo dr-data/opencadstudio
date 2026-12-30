@@ -1,14 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-  <!-- Small objects being grouped -->
-  <circle cx="8.5" cy="8.5" r="2" fill="none" stroke="#cccccc" stroke-width="1.3"/>
-  <line x1="13" y1="7" x2="17" y2="10" stroke="#cccccc" stroke-width="1.3" stroke-linecap="round"/>
-  <rect x="12.5" y="12" width="4" height="3" fill="none" stroke="#cccccc" stroke-width="1.2" rx="0.5"/>
-  <!-- Dashed selection boundary -->
-  <rect x="4.5" y="4.5" width="15" height="15" fill="none" stroke="#aaaaaa" stroke-width="1.2"
-        stroke-dasharray="2.5,1.5" rx="1"/>
-  <!-- Base point indicator at bottom-left corner -->
-  <circle cx="4.5" cy="19.5" r="1.5" fill="#4a9eff"/>
-  <!-- Small cross at base point -->
-  <line x1="2.5" y1="19.5" x2="6.5" y2="19.5" stroke="#4a9eff" stroke-width="1" stroke-linecap="round"/>
-  <line x1="4.5" y1="17.5" x2="4.5" y2="21.5" stroke="#4a9eff" stroke-width="1" stroke-linecap="round"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><defs><mask id="m1" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16"><path d="M0 0H16V16H0Z" fill="#fff"/><path d="M9 9H15V15H9Z" fill="#000"/></mask></defs><g mask="url(#m1)"><path d="M1.5 1.5H10.5V10.5H1.5Z" fill="none" stroke="#ffffff"/></g><path d="M12.5 9.5L12.5 14.5" fill="none" stroke="#4a9eff"/><path d="M10 12.5L15 12.5" fill="none" stroke="#4a9eff"/></svg>

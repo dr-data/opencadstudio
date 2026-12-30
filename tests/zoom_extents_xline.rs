@@ -1,8 +1,8 @@
 // Regression for #284: ZOOM Extents must ignore the ±1e6 display segments
 // that XLine/Ray tessellate into, instead of fitting the camera to them.
-use acadrust::entities::{Line, XLine};
-use acadrust::types::Vector3;
-use acadrust::EntityType;
+use document::entities::{Line, XLine};
+use document::types::Vector3;
+use document::EntityType;
 use OpenCADStudio::scene::Scene;
 
 fn add_rect(scene: &mut Scene) {
@@ -34,7 +34,7 @@ fn fit_all_ignores_xline_display_extent() {
 
     scene.fit_all();
 
-    let cam = scene.camera.borrow();
+    let cam = scene.view_state.camera.borrow();
     assert!(
         cam.distance.is_finite() && cam.distance < 1000.0,
         "camera must fit the 10x10 rectangle, not the xline's 1e6 display \
@@ -56,7 +56,7 @@ fn fit_all_with_only_xline_fits_base_point() {
 
     scene.fit_all();
 
-    let cam = scene.camera.borrow();
+    let cam = scene.view_state.camera.borrow();
     assert!(
         cam.distance.is_finite() && cam.distance < 1000.0,
         "xline-only drawing must fit near the base point, not ±1e6 \

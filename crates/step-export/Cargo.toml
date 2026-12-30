@@ -1,0 +1,14 @@
+[package]
+name = "step-export"
+description = "ISO 10303-21 writer for the neutral STEP B-rep model, and the mapper that reads a Part 21 file into that model; vendored from solidcore"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcore = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-record = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }

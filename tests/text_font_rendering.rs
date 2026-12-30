@@ -1,7 +1,7 @@
-use acadrust::entities::{Insert, MText};
-use acadrust::tables::{BlockRecord, TextStyle};
-use acadrust::types::Vector3;
-use acadrust::{CadDocument, EntityType, Handle};
+use document::entities::{Insert, MText};
+use document::tables::{BlockRecord, TextStyle};
+use document::types::Vector3;
+use document::{Document, EntityType, Handle};
 use OpenCADStudio::scene::cache::block_cache::{expand_insert, BlockCache};
 use OpenCADStudio::scene::view::render::InheritStyle;
 use OpenCADStudio::scene::WireModel;
@@ -27,8 +27,9 @@ fn expand_block_mtext(
     font_file: &str,
     mtext_at: Vector3,
     insert_at: Vector3,
+    display_options: OpenCADStudio::scene::cache::block_cache::DisplayOptions,
 ) -> Vec<WireModel> {
-    let mut doc = CadDocument::new();
+    let mut doc = Document::new();
 
     let mut style = TextStyle::new("SHOP");
     style.font_file = font_file.to_string();
@@ -43,18 +44,29 @@ fn expand_block_mtext(
     mtext.style = "SHOP".to_string();
     mtext.height = 20.0;
     mtext.rectangle_width = 0.0;
-    let mut sub = EntityType::MText(mtext);
+    let mut sub = EntityType::MText(Box::new(mtext));
     sub.common_mut().owner_handle = br_h;
     doc.add_entity(sub).unwrap();
 
     let ins = Insert::new("LABEL_BLOCK", insert_at);
-    doc.add_entity(EntityType::Insert(ins.clone())).unwrap();
-    let cache = BlockCache::build(&doc, 1.0, [0.0, 0.0, 0.0, 1.0], &Default::default());
+    doc.add_entity(EntityType::Insert(Box::new(ins.clone()))).unwrap();
+    let cache = BlockCache::build(
+        &doc,
+        1.0,
+        None,
+        true,
+        [0.0, 0.0, 0.0, 1.0],
+        None,
+        &Default::default(),
+        display_options,
+    );
     expand_insert(
+        &doc,
         &cache,
         &ins,
         Handle::new(999),
         [1.0, 1.0, 1.0, 1.0],
+        0,
         0.0,
         [0.0; 8],
         1.0,
@@ -65,7 +77,10 @@ fn expand_block_mtext(
             pat_len: 0.0,
             pat: [0.0; 8],
             lw_px: 1.0,
+            off: false,
         },
+        0,
+        false,
         false,
         1.0,
         None,
@@ -75,6 +90,10 @@ fn expand_block_mtext(
         // Annotation scale: 1.0 = no annotative scaling, matching the
         // `BlockCache::build(&doc, 1.0, ...)` call above.
         1.0,
+        OpenCADStudio::scene::BlockScalePolicy::FromInsert,
+        false,
+        1.0,
+        display_options,
     )
     .expect("block defn is cached")
 }
@@ -91,6 +110,7 @@ fn block_nested_mtext_uses_its_style_font() {
         "arial.ttf",
         Vector3::new(0.0, 0.0, 0.0),
         Vector3::new(100.0, 50.0, 0.0),
+        Default::default(),
     );
 
     assert!(
@@ -118,6 +138,7 @@ fn block_nested_colour_split_mtext_keeps_per_wire_colour() {
         "txt",
         Vector3::new(0.0, 0.0, 0.0),
         Vector3::new(100.0, 50.0, 0.0),
+        Default::default(),
     );
 
     let mut colours: Vec<[u8; 3]> = wires
@@ -155,6 +176,7 @@ fn block_nested_mtext_fill_tris_keep_paired_low_half_at_utm() {
         "DejaVu Sans",
         Vector3::new(500_000.0, 4_000_000.0, 0.0),
         Vector3::new(0.0, 0.0, 0.0),
+        Default::default(),
     );
 
     let fill_wires: Vec<&WireModel> = wires.iter().filter(|w| !w.fill_tris.is_empty()).collect();

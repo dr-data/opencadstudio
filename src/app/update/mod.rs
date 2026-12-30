@@ -1,5 +1,31 @@
-use super::{ArrowKey, Message, OpenCADStudio};
-use crate::scene::VIEWCUBE_DRAW_PX;
+use ocs_ui::ui::window::open_progress::format_size;
+use super::{ArrowKey, Message, OpenCADStudio, TextEntryMode};
+use crate::command::CadCommand;
+use crate::io::plot_style::PlotStyleTableExt as _;
+use crate::ui::command_line::CommandHistoryMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::font_picker::FontChoice;
+use crate::ui::messages::BackgroundMsg;
+use crate::ui::messages::FileOpenMsg;
+use crate::ui::messages::FramePulseMsg;
+use crate::ui::messages::HistoryMsg;
+use crate::ui::messages::MTextMsg;
+use crate::ui::messages::OsWindowMsg;
+use crate::ui::messages::PaneMsg;
+use crate::ui::messages::SaveMsg;
+use crate::ui::messages::ScriptMsg;
+use crate::ui::messages::SelectionEditMsg;
+use crate::ui::messages::SnapMsg;
+use crate::ui::messages::StatusBarMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::UnsavedDialogMsg;
+use crate::ui::messages::ViewCubeMsg;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::WindowMsg;
+use crate::ui::window::alias_editor::AliasMsg;
+use crate::ui::window::plugin_dialog::PluginDialogMsg;
+use crate::ui::window::find_replace::FindMsg;
+use crate::ui::window::shortcuts::ShortcutMsg;
 use crate::ui::PropertiesPanel;
 use iced::time::Instant;
 use iced::Task;
@@ -8,72 +34,153 @@ use iced::Task;
 /// keyboard can't reach the main window (command line, F-key toggles, edit
 /// shortcuts) while a dialog is up. `CommandEscape` is handled separately (it
 /// closes the modal); a modal's own text fields emit their own messages, which
-/// are not in this set. See [`OpenCADStudio::update`] and #126.
-fn is_modal_blocked_key_msg(msg: &Message) -> bool {
+/// are not in this set. See [`OpenCADStudio::update`] and #126. The drafting
+/// toggles (grid, snap, ortho, polar, object snaps, tracking, dynamic input)
+/// are not in it: their keys reach them only through `ShortcutMsg::Pressed`,
+/// so what is left is a click on their controls.
+pub(crate) fn is_modal_blocked_key_msg(msg: &Message) -> bool {
     matches!(
         msg,
         Message::CommandInput(_)
-            | Message::CommandAppendChar(_)
-            | Message::CommandSpace
-            | Message::CommandFinalize
-            | Message::CommandBackspace
-            | Message::CommandHistoryPrev
-            | Message::CommandHistoryNext
+            | Message::CommandLine(CommandLineMsg::PasteMarkup)
+            | Message::CommandLine(CommandLineMsg::AppendChar(_))
+            | Message::CommandLine(CommandLineMsg::Space)
+            | Message::CommandLine(CommandLineMsg::Finalize)
+            | Message::CommandLine(CommandLineMsg::Backspace)
+            | Message::CommandHistory(CommandHistoryMsg::Prev)
+            | Message::CommandHistory(CommandHistoryMsg::Next)
             | Message::ArrowKeyPressed { .. }
-            | Message::CommandLineArrowProbe { .. }
-            | Message::CommandLineArrowResolved { .. }
-            | Message::DynTabNext
-            | Message::MTextCaretMove(_)
-            | Message::DeleteSelected
-            | Message::ToggleSnapEnabled
-            | Message::ToggleGrid
-            | Message::ToggleOrtho
-            | Message::ToggleGridSnap
-            | Message::TogglePolar
-            | Message::ToggleOTrack
-            | Message::ToggleDynInput
-            | Message::ShortcutPressed(_)
-            | Message::TabNew
-            | Message::OpenFile
-            | Message::SaveFile
-            | Message::SaveAs
-            | Message::Undo
-            | Message::Redo
-            | Message::FindReplaceOpen
+            | Message::CommandLine(CommandLineMsg::ArrowProbe { .. })
+            | Message::CommandLine(CommandLineMsg::ArrowResolved { .. })
+            | Message::CommandLine(CommandLineMsg::SpaceProbe)
+            | Message::CommandLine(CommandLineMsg::SpaceResolved)
+            | Message::CommandLine(CommandLineMsg::DynTabNext)
+            | Message::CommandLine(CommandLineMsg::DynTabPrev)
+            | Message::MText(MTextMsg::CaretMove(_))
+            | Message::SelectionEdit(SelectionEditMsg::DeleteSelected)
+            | Message::Shortcut(ShortcutMsg::Pressed(_))
+            | Message::Tab(TabMsg::New)
+            | Message::FileOpen(FileOpenMsg::OpenFile)
+            | Message::Save(SaveMsg::File)
+            | Message::Save(SaveMsg::As)
+            | Message::History(HistoryMsg::Undo)
+            | Message::History(HistoryMsg::Redo)
+            | Message::Find(FindMsg::Open)
     )
 }
 
-fn perf_message_label(msg: &Message) -> &'static str {
+#[inline]
+pub(in crate::app) fn unwrap_doc_window(msg: &Message) -> &Message {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Message::DocWindow(_, inner) = msg {
+        return inner.as_ref();
+    }
+    msg
+}
+
+/// An arrow key for a dialog list: its direction, and whether Shift is held.
+/// A key comes as a frame's `ArrowKeyPressed` or as a shortcut name.
+fn list_arrow(msg: &Message) -> Option<(ArrowKey, bool)> {
     match msg {
-        Message::ViewportLeftPress | Message::PanePress(_) => "pointer-down",
-        Message::ViewportLeftRelease | Message::PaneRelease(_) => "pointer-up",
-        Message::ViewportMove(_) | Message::PaneMove(_, _) => "pointer-move",
-        Message::CommandFinalize => "command-finalize",
-        Message::CommandEscape => "command-escape",
-        Message::Undo | Message::UndoMany(_) => "undo",
-        Message::Redo | Message::RedoMany(_) => "redo",
-        Message::DeleteSelected => "delete",
-        Message::HoverDwellTick => "hover-dwell",
-        Message::InteractionIndexReady { .. } => "interaction-index-ready",
+        Message::ArrowKeyPressed {
+            direction,
+            extend_selection,
+            ..
+        } => Some((*direction, *extend_selection)),
+        Message::Shortcut(ShortcutMsg::Pressed(key)) => {
+            let (shift, name) = match key.strip_prefix("SHIFT+") {
+                Some(name) => (true, name),
+                None => (false, key.as_str()),
+            };
+            let direction = match name {
+                "ARROWUP" => ArrowKey::Up,
+                "ARROWDOWN" => ArrowKey::Down,
+                "ARROWLEFT" => ArrowKey::Left,
+                "ARROWRIGHT" => ArrowKey::Right,
+                _ => return None,
+            };
+            Some((direction, shift))
+        }
+        _ => None,
+    }
+}
+
+fn perf_message_label(msg: &Message) -> &'static str {
+    match unwrap_doc_window(msg) {
+        Message::Viewport(ViewportMsg::LeftPressAt(_))
+        | Message::Viewport(ViewportMsg::LayoutPressAt { .. })
+        | Message::Viewport(ViewportMsg::LeftPress)
+        | Message::Pane(PaneMsg::Press(_))
+        | Message::Pane(PaneMsg::PressAt(..)) => "pointer-down",
+        Message::Viewport(ViewportMsg::LeftRelease) | Message::Pane(PaneMsg::Release(_)) => {
+            "pointer-up"
+        }
+        Message::Viewport(ViewportMsg::Move(_)) | Message::Pane(PaneMsg::Move(_, _)) => {
+            "pointer-move"
+        }
+        Message::CommandLine(CommandLineMsg::Finalize) => "command-finalize",
+        Message::CommandLine(CommandLineMsg::Escape) => "command-escape",
+        Message::History(HistoryMsg::Undo) | Message::History(HistoryMsg::UndoMany(_)) => "undo",
+        Message::History(HistoryMsg::Redo) | Message::History(HistoryMsg::RedoMany(_)) => "redo",
+        Message::SelectionEdit(SelectionEditMsg::DeleteSelected) => "delete",
+        Message::FramePulse(FramePulseMsg::HoverDwellTick) => "hover-dwell",
+        Message::Snap(SnapMsg::DwellTick) => "snap-dwell",
+        Message::FramePulse(FramePulseMsg::MoveCoalesceTick) => "move-coalesce",
+        Message::Background(BackgroundMsg::InteractionIndexReady { .. }) => {
+            "interaction-index-ready"
+        }
         _ => "other",
     }
 }
 
-const VIEWCUBE_HIT_SIZE: f32 = VIEWCUBE_DRAW_PX;
+/// Capture only the enum variant for slow PERF "other" messages. A bounded
+/// fmt sink aborts before formatting potentially huge payloads (documents,
+/// clipboard data, etc.), so diagnostics never clone an entire message.
+fn perf_variant_name(msg: &Message) -> String {
+    struct VariantPrefix(String);
+    impl std::fmt::Write for VariantPrefix {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            for character in part.chars() {
+                if matches!(character, '(' | '{') || character.is_whitespace() || self.0.len() >= 72
+                {
+                    return Err(std::fmt::Error);
+                }
+                self.0.push(character);
+            }
+            Ok(())
+        }
+    }
+    let mut prefix = VariantPrefix(String::with_capacity(32));
+    let _ = std::fmt::write(&mut prefix, format_args!("{msg:?}"));
+    prefix.0
+}
 
-fn format_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB", b / KB)
-    } else {
-        format!("{bytes} B")
+/// Resolves once `delay` has passed, for hover delays (the dock's, a drawing
+/// tab's layouts list): a sleeping helper thread, or a browser timer on the
+/// web build.
+pub(in crate::app) fn rest(delay: std::time::Duration) -> impl std::future::Future<Output = ()> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel::<()>();
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let _ = tx.send(());
+    });
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        let fire = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let _ = tx.send(());
+        });
+        let fire = js_sys::Function::from(fire);
+        let ms = i32::try_from(delay.as_millis()).unwrap_or(i32::MAX);
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments(
+            fire.as_ref(),
+            ms,
+            &js_sys::Array::new(),
+        );
+    }
+    // A dropped sender (no window, failed timer) resolves at once.
+    async move {
+        let _ = rx.await;
     }
 }
 
@@ -88,33 +195,131 @@ fn reorder_insertion_index(from: usize, to: usize, after: bool, len: usize) -> O
     (insertion != from).then_some(insertion)
 }
 
-mod command;
+mod block_list_keys;
+#[cfg(test)]
+mod block_ops_tests;
+#[cfg(test)]
+mod block_palette_library_tests;
+pub(super) mod blocks_palette;
+pub(in crate::app) mod command;
+pub(crate) mod context_menu;
+mod mouse_buttons;
 mod dialog;
+mod dimstyle_dialog;
 mod dynamic;
-mod file;
+pub(in crate::app) mod file;
+pub(super) mod files_palette;
+mod graphic_attributes;
+mod grip_arc_dims;
+mod grip_dims;
+mod interface_settings;
+mod layout_list_keys;
+pub(in crate::app) mod linetype_manager;
+pub(in crate::app) mod mleader_style;
+mod panel_list_keys;
+mod panel_tab;
+pub(super) mod tool_palettes;
+pub(in crate::app) use file::background_task;
+pub(in crate::app) use file::background_task_with_progress;
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::app) use file::native_paths_match;
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::app) use file::panic_detail;
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::app) mod panic_guard;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod panic_guard_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_grips;
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::app) use plugin_grips::SETTLE_WATCHDOG;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod document_delta_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod selection_cycle_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod grip_arc_dims_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod grip_dims_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_attach_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod plugin_grips_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod plugin_grips_base_tests;
+pub(crate) mod qselect;
 mod style;
-mod util;
+pub(crate) mod style_import;
+mod style_list_keys;
+pub(in crate::app) mod table_style_cells;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(in crate::app) mod undo_record_guard;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod undo_record_guard_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod worker_file_reads_tests;
+pub(in crate::app) mod util;
 mod viewport;
+pub(in crate::app) mod viewport_snap;
+#[cfg(test)]
+mod xref_manager_preview_tests;
 
 impl OpenCADStudio {
     pub(in crate::app) fn reset_modal_geometry(&mut self) {
-        self.modal_offset = iced::Vector::ZERO;
-        self.modal_resize = iced::Vector::ZERO;
-        self.modal_content_size = None;
-        self.modal_drag_last = None;
-        self.modal_dragging = false;
-        self.modal_resizing = false;
+        self.modal_frame.modal_offset = iced::Vector::ZERO;
+        self.modal_frame.modal_resize = iced::Vector::ZERO;
+        self.modal_frame.modal_content_size = None;
+        self.modal_frame.modal_drag_last = None;
+        self.modal_frame.modal_dragging = false;
+        self.modal_frame.modal_resizing = false;
+    }
+
+    /// Refill the Command History pallet's log (it shows the same text the
+    /// expanded command line does).
+    pub(in crate::app) fn sync_command_history_panel(&mut self) {
+        let latest = self.command_line.history_plain_text();
+        if self.command_line_ui.history_content.text() != latest {
+            self.command_line_ui.history_content =
+                iced::widget::text_editor::Content::with_text(&latest);
+        }
+    }
+
+    /// How many lines the command line shows above its input over the band
+    /// `band` of a pallet docked below; `None` for as many as it is set to.
+    pub(in crate::app) fn recent_line_limit(&self, band: f32) -> Option<usize> {
+        // Lines the user keeps for good all stay over a docked pallet too.
+        (band > 0.0 && !self.command_line.keeps_lines()).then_some(1)
+    }
+
+    /// Gives the texts above the input to the buffers they are selected in. One
+    /// that did not change keeps its selection.
+    fn sync_recent_lines(&mut self) {
+        let docked = self.tabs[self.active_tab].dock_inset.is_some_and(|d| d.2 > 0.0);
+        let band = if docked { self.command_line_band() } else { 0.0 };
+        let texts = self.command_line.recent_texts(self.recent_line_limit(band));
+        let contents = &mut self.command_line_ui.recent_contents;
+        contents.truncate(texts.len());
+        for (k, text) in texts.iter().enumerate() {
+            let fresh = || iced::widget::text_editor::Content::with_text(text);
+            match contents.get_mut(k) {
+                Some(content) if content.text() == *text => {}
+                Some(content) => *content = fresh(),
+                None => contents.push(fresh()),
+            }
+        }
     }
 
     fn sync_open_command_history(&mut self) {
-        if !self.command_line.history_open {
+        self.sync_recent_lines();
+        if !self.command_line.history_open && !self.panels_shown.show_command_history {
             return;
         }
         let latest = self.command_line.history_plain_text();
-        if self.history_content.text() == latest {
+        if self.command_line_ui.history_content.text() == latest {
             return;
         }
-        self.history_content = iced::widget::text_editor::Content::with_text(&latest);
+        self.command_line_ui.history_content =
+            iced::widget::text_editor::Content::with_text(&latest);
         // The outer scrollable is anchored to the newest lines. Leaving the
         // editor cursor at its initial position also keeps horizontal scroll at
         // zero, so the first glyph of each line cannot be clipped.
@@ -123,69 +328,388 @@ impl OpenCADStudio {
     /// Close the active in-canvas modal (Plan B), mirroring what closing the
     /// old OS window did: a style editor discards its staged (un-applied)
     /// changes, and the ribbon tool that launched the dialog is de-highlighted.
-    fn close_active_modal(&mut self) {
+    pub(in crate::app) fn close_active_modal(&mut self) {
+        self.mark_startup_modal_shown();
+        if let Some(kind) = self.active_modal {
+            self.style_manager.list_keys.remove(&kind);
+        }
         use super::ModalKind::*;
-        if self.active_modal == Some(Plot) && self.print_all_options {
-            if let Some(previous) = self.print_all_options_prev.take() {
-                self.plot_dialog = previous;
+        let mut back_to_surface = false;
+        let mut back_to_traverse = false;
+        let mut back_to_grading = false;
+        let mut grading_surface_closed = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.active_modal == Some(DocxDrop) {
+            self.dialogs.import_dialogs.docx_drop = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.active_modal == Some(SpreadsheetDrop) {
+            self.dialogs.import_dialogs.spreadsheet_drop = None;
+        }
+        // Closing the window of a running change cancels it.
+        if self.active_modal == Some(ChangeElevation) {
+            self.change_elevation_cancel();
+        }
+        if self.active_modal == Some(SectionVolumes) {
+            self.section_volumes_cancel();
+        }
+        if self.active_modal == Some(ShrinkWrap) {
+            self.shrink_wrap_closed();
+        }
+        if self.active_modal == Some(IfccadAlphaWarning) {
+            self.pending.pending_ifccad_alpha_save = None;
+            self.pending.pending_conversion_save = None;
+            self.save_warnings.conversion_losses.clear();
+            self.save_warnings.conversion_loss_allowed = false;
+            self.pending.pending_close = None;
+            self.save_dialog.save_dialog_for_unsaved = false;
+        }
+        // Closing the Array window any way but OK takes its preview back.
+        if self.active_modal == Some(ArrayClassic)
+            && self.dialogs.array_classic.take().is_some_and(|state| state.previewed.is_some())
+        {
+            self.undo_steps_reported(1, false);
+        }
+        if self.active_modal == Some(IfcPlan) {
+            self.dialogs.import_dialogs.ifc_plan = None;
+        }
+        // The window keeps the cloud it read for the attach.
+        if self.active_modal == Some(PointCloudAttach) {
+            self.point_ui.point_cloud_attach = None;
+        }
+        // The floating FILTER, Quick Select and Import layers windows close
+        // with their drawing (their ✕ and Esc go through their own Cancel).
+        if self.active_modal == Some(MultiPlot) {
+            self.clear_multiplot_preview();
+        }
+        if self.active_modal == Some(Filter) && self.dialogs.filter_dialog.take().is_some() {
+            self.filter_refresh_live();
+        }
+        if self.active_modal == Some(QuickSelect) {
+            self.qselect_clear_preview();
+            if let Some(state) = self.dialogs.qselect.take() {
+                self.dialogs.qselect_settings = Some((&state).into());
             }
-            if let Some(previous) = self.print_all_plot_style_prev.take() {
-                self.active_plot_style = previous;
+        }
+        if self.active_modal == Some(LayerImport) {
+            self.layer_manager.layer_import = None;
+        }
+        if self.active_modal == Some(ViewTemplates) {
+            self.dialogs.view_templates = None;
+        }
+        if self.active_modal == Some(BlockEditorSettings) {
+            self.block_dialogs.block_editor_settings = None;
+        }
+        if self.active_modal == Some(VisualStyles) {
+            self.dialogs.visual_styles_crease = None;
+        }
+        if self.active_modal == Some(BlockCycleOrder) {
+            self.block_dialogs.block_cycle_order = None;
+        }
+        if self.active_modal == Some(GeometryCleanupSettings) {
+            self.palettes.geometry_cleanup.dialog = None;
+        }
+        // Plot Style opened from PLOT behaves as a child modal.
+        // Closing it restores the parent Plot dialog instead of returning
+        // to the drawing.
+        // Options opened from a PDF dialog returns to it.
+        if self.active_modal == Some(Options) {
+            if let Some(parent) = self.options_dialog.options_parent.take() {
+                self.options_dialog.options_saved = None;
+                self.options_dialog.options_restore_confirm = false;
+                self.active_modal = Some(parent);
+                return;
             }
-            if let Some(previous) = self.print_all_plot_window_prev.take() {
-                self.plot_window = previous;
+        }
+        // The Cell Data Format window and the Text Style manager opened from
+        // the table style window return to it.
+        if self.active_modal == Some(TableCellFormat) && self.table_style_dialog.ts_format_return {
+            self.table_style_format_back(None);
+            return;
+        }
+        if self.active_modal == Some(TextStyle) && self.table_style_dialog.ts_text_return {
+            self.table_style_back_from_text_styles();
+            return;
+        }
+        // The Text Style manager opened from the multileader style window
+        // returns to it.
+        if self.active_modal == Some(TextStyle) && self.style_manager.style_parent_stage.is_some() {
+            if self.style_dialogs.dsd.edit.is_some() {
+                self.dim_style_back_from_text_styles();
+            } else {
+                self.mleader_style_back_from_text_styles();
             }
-            self.print_all_options = false;
+            return;
+        }
+        // The multileader and dimension style windows keep what they changed
+        // as one step.
+        if self.active_modal == Some(MLeaderStyle) {
+            self.mleader_style_close();
+        }
+        if self.active_modal == Some(DimStyle) {
+            self.dim_style_close();
+        }
+        if self.active_modal == Some(TableStyle)
+            && std::mem::take(&mut self.table_style_manager.tablestyle_parent_table)
+        {
+            self.return_to_table_insert();
+            return;
+        }
+        if self.active_modal == Some(Plotstyle) {
+            if let Some(baseline) = self.plot_style_panel.plotstyle_panel_baseline.take() {
+                self.plot_style_panel.active_plot_style = baseline;
+            }
+            if let Some((plot_offset, plot_resize)) =
+                self.plot_style_panel.plotstyle_parent_plot_geometry.take()
+            {
+                self.active_modal = Some(Plot);
+
+                self.reset_modal_geometry();
+                self.modal_frame.modal_offset = plot_offset;
+                self.modal_frame.modal_resize = plot_resize;
+
+                return;
+            }
+        }
+        if self.active_modal == Some(Plot) && self.print_all.print_all_options {
+            if let Some(previous) = self.print_all.print_all_options_prev.take() {
+                self.plot_ui.plot_dialog = previous;
+            }
+            if let Some(previous) = self.print_all.print_all_plot_style_prev.take() {
+                self.plot_style_panel.active_plot_style = previous;
+            }
+            if let Some(previous) = self.print_all.print_all_plot_window_prev.take() {
+                self.plot_ui.plot_window = previous;
+            }
+            if let Some(previous) = self.print_all.print_all_plot_setup_prev.take() {
+                self.plot_ui.plot_setup_template = previous;
+            }
+            self.print_all.print_all_options = false;
+            self.refresh_print_all_setups();
             self.active_modal = Some(PrintAll);
             self.reset_modal_geometry();
             return;
         }
+        // The text style window keeps what it did (New, Delete, Rename, Set
+        // Current, Apply) as one undo step; what Apply did not write was
+        // answered for before closing.
+        if self.active_modal == Some(TextStyle) {
+            self.text_style_manager.textstyle_card = None;
+            self.style_stage_commit();
+            self.style_manager.style_stage = None;
+        }
         if matches!(
             self.active_modal,
-            Some(TextStyle | DimStyle | TableStyle | MLeaderStyle | MlStyle)
+            Some(TextStyle | DimStyle | TableStyle | MLeaderStyle | MlStyle | LinetypeManager)
         ) {
             self.style_stage_discard();
+        }
+        if self.active_modal == Some(StyleImport) {
+            self.style_import_cancel();
+            return;
+        }
+        if self.active_modal == Some(PointStyle) {
+            self.point_ui.point_style_tab_id = None;
+            self.point_ui.point_mode_buf = None;
         }
         if self.active_modal == Some(ScaleManager) {
             self.scale_stage_discard();
         }
         if self.active_modal == Some(DraftingSettings) {
-            self.snap_popup_open = false;
+            self.snap_ui.snap_popup_open = false;
+            self.drafting_settings.drafting_settings_close_confirm = false;
+            self.drafting_settings.drafting_settings_state = None;
+            self.drafting_settings.drafting_settings_saved = None;
+        }
+        if self.active_modal == Some(Options) {
+            self.options_dialog.options_saved = None;
+            self.options_dialog.options_restore_confirm = false;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.active_modal == Some(FileInUse) {
-            self.pending_save_failure = None;
-            self.pending_close = None;
+            self.pending.pending_save_failure = None;
+            self.pending.pending_close = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.active_modal == Some(ExternalChange) {
-            self.pending_external_change = None;
-            self.pending_close = None;
+            self.pending.pending_external_change = None;
+            self.pending.pending_close = None;
         }
         match self.active_modal {
             // Dismissing these via ✕ is the cancel/decline path.
-            Some(Unsaved) => self.pending_close = None,
+            Some(Unsaved) => self.pending.pending_close = None,
+            Some(BlockEditChanges) => self.cancel_block_edit_close(),
             Some(AssocPrompt) => self.mark_assoc_prompted(),
             // Cancel: leave the layer (and its objects) untouched.
-            Some(LayerDeleteWarning) => self.layer_delete_pending = None,
-            // Cancel: drop the working copy without touching the block.
-            Some(AttributeEditor) => {
-                self.attr_editor_handle = None;
-                self.attr_editor_block.clear();
-                self.attr_editor_rows.clear();
-                self.attr_editor_selected = 0;
-                self.attr_editor_tab = crate::ui::window::attribute_editor::AttrTab::Attribute;
+            Some(LayerDeleteWarning) => self.layer_manager.layer_delete_pending = None,
+            // ✕ is Cancel: what was not applied is taken back.
+            Some(AttributeEditor) => self.attr_editor_end(false),
+            Some(GeometricTolerance) => self.dialogs.geometric_tolerance = None,
+            Some(BlockDefinition) => self.block_dialogs.block_definition = None,
+            Some(AttMan) => self.attribute_dialogs.attman = None,
+            Some(BlockEditPicker) => self.block_dialogs.block_edit_picker = None,
+            Some(Rename) => self.dialogs.rename_dialog = None,
+            Some(Purge) => self.dialogs.purge_dialog = None,
+            Some(DrawingProperties) => self.dialogs.drawing_properties = None,
+            Some(GeographicLocation) => self.dialogs.geographic_location = None,
+            Some(PartsList) => self.dialogs.parts_list = None,
+            Some(PlanSheets) => self.dialogs.plan_sheets = None,
+            Some(ReviewNote) => self.dialogs.review_note = None,
+            Some(SelectSimilarSettings) => self.dialogs.select_similar_settings = None,
+            Some(BlockSaveAs) => self.block_dialogs.block_save_as = None,
+            Some(BlockVisibility) => self.block_dialogs.block_visibility = None,
+            Some(BlockLookup) => self.block_dialogs.block_lookup = None,
+            Some(BlockPropertiesTable) => self.block_dialogs.block_properties_table = None,
+            Some(PdfAttach) => self.pdf_dialogs.pdf_attach = None,
+            Some(UnderlayLayers) => self.dialogs.underlay_layers = None,
+            Some(PdfImportSettings) => self.pdf_dialogs.pdf_import_settings = None,
+            // OK or Cancel: TXT2MTXT asks for its selection again.
+            Some(Txt2MtxtSettings) => {
+                self.dialogs.txt2mtxt_dialog = None;
+                if let Some(prompt) = self.tabs[self.active_tab]
+                    .active_cmd
+                    .as_ref()
+                    .map(|command| command.prompt())
+                {
+                    self.command_line.push_info(&prompt);
+                }
             }
-            // Closing (✕) discards edits made since the last Apply — matching the
-            // style editors. Committing happens only through the Apply button.
-            Some(Aliases) => self.alias_editor_rows.clear(),
-            Some(Shortcuts) => self.shortcut_editor_rows.clear(),
-            Some(LayerStateEditor) => {
-                self.layer_state_edit_draft = None;
-                self.layer_state_edit_filter.clear();
-                self.layer_state_edit_color_open = None;
+            // OK or Cancel: MATCHPROP asks for its destinations again.
+            Some(MatchPropSettings) => {
+                self.dialogs.matchprop_dialog = None;
+                if let Some(prompt) = self.tabs[self.active_tab]
+                    .active_cmd
+                    .as_ref()
+                    .map(|command| command.prompt())
+                {
+                    self.command_line.push_info(&prompt);
+                }
             }
-            Some(Recovery) => self.recovery_report = None,
+            Some(PdfImportFile) => self.pdf_dialogs.pdf_import_file = None,
+            Some(ImportFile) => self.dialogs.import_dialogs.file = None,
+            Some(DgnImport) => self.dialogs.import_dialogs.dgn = None,
+            Some(TdsImport) => self.dialogs.import_dialogs.tds = None,
+            // Cancel and ✕ stop the import at this mesh in
+            // `Message::CloseModal`; closed for another window, the import
+            // is dropped.
+            Some(TdsMaterial) => self.dialogs.import_dialogs.tds_material = None,
+            // OK or ✕ dismisses this map; the next one follows.
+            // Cancel or ✕ leaves the cells as they were.
+            Some(TableCellWarning) => self.table_edit_ui.table_cell_warning = None,
+            Some(AnnotationScalePrompt) => self.anno_scale.anno_scale_prompt = None,
+            // Cancel or ✕ ends the command that asked (measured).
+            // Cancel or ✕ drops the window; what Apply wrote stays.
+            Some(PointGroup) => self.point_ui.point_tools.point_group = None,
+            Some(TraverseSettings) => self.palettes.traverse_settings = None,
+            // ✕ is Cancel: nothing is done and the rows stay.
+            Some(TraverseUnsaved) => self.palettes.traverse.pending = None,
+            // A message from the adjustment window closes back onto it.
+            Some(TraverseNotice) => {
+                self.palettes.traverse_notice = None;
+                back_to_traverse = self.palettes.traverse_adjust.is_some();
+                // A grading message closes onto the window it leads to.
+                back_to_grading = !self.dialogs.grading_dialogs.windows.is_empty();
+            }
+            Some(TraverseAdjust) => {
+                self.palettes.traverse_adjust = None;
+                // The adjustment's preview leaves with the window; the
+                // editor's labels stay.
+                self.traverse_adjust_preview();
+            }
+            // Settings close back onto the adjustment window.
+            Some(TraverseAdjustSettings) => {
+                self.palettes.traverse_adjust_settings = None;
+                back_to_traverse = self.palettes.traverse_adjust.is_some();
+            }
+            Some(PointSettings) => self.point_ui.point_tools.settings = None,
+            Some(CorridorPoints) => self.point_ui.point_tools.corridor = None,
+            Some(CreateSurface) => {
+                // A grading group's surface, made or not: the group goes on.
+                grading_surface_closed = self.dialogs.surface_dialogs.create.take().is_some_and(|w| matches!(w.purpose, crate::ui::window::surface_dialogs::Purpose::Grading(..)));
+            }
+            // The window on top closes back to the one under it.
+            Some(Grading) => back_to_grading = self.grading_window_closed(),
+            Some(GradingGroupSelect) => self.dialogs.surface_dialogs.grading = None,
+            Some(CorridorSurfaces) => self.dialogs.surface_dialogs.corridor = None,
+            Some(CropSurface) => self.dialogs.surface_dialogs.crop = None,
+            Some(ParcelCreate) => {
+                self.dialogs.parcel_dialogs.create = None;
+                // Cancel from the layout tools' form: back to the tools' prompt.
+                if self.palettes.parcel_layout.open {
+                    let _ = self.parcel_layout_tool("IDLE");
+                }
+            }
+            Some(ParcelRow) => self.dialogs.parcel_dialogs.row = None,
+            Some(FeatureLineCreate) => {
+                let d = &mut self.dialogs.feature_line_dialogs;
+                // A window over Create Feature Lines closes back to it.
+                match d.create.as_mut() {
+                    Some(w) if w.site_props.is_some() || w.template_edit.is_some() || w.layer_pick => {
+                        w.site_props = None;
+                        w.template_edit = None;
+                        w.layer_pick = false;
+                        return;
+                    }
+                    _ => d.create = None,
+                }
+            }
+            Some(FeatureLineList) => self.dialogs.feature_line_dialogs.list = None,
+            Some(FeatureLineCorridor) => self.dialogs.feature_line_dialogs.corridor = None,
+            Some(ParcelMisc) => {
+                self.dialogs.parcel_dialogs.site_edit = None;
+                self.dialogs.parcel_dialogs.table = None;
+                // Cancel in the Renumber tool's Site window: back to its path.
+                if self.dialogs.parcel_dialogs.renumber.take().is_some_and(|w| w.site_only) {
+                    self.parcel_renumber_resume(false);
+                }
+            }
+            Some(PointBlocks) => self.point_ui.point_tools.blocks = None,
+            // Cancel stops the conversion; the blocks made stay.
+            Some(BlockDuplicate) => self.finish_block_job(),
+            // Cancel stops the replacement; the points made stay.
+            Some(DuplicatePoint) => {
+                self.point_ui.point_tools.duplicate = None;
+                self.point_ui.point_tools.legacy_job = None;
+            }
+            Some(SurfaceDetail) => self.surface_detail = None,
+            Some(SurfaceList) => {
+                match self.surface_list.take() {
+                    // The point cloud list goes back to its window.
+                    Some(s) if s.clouds.is_some() => back_to_surface = true,
+                    Some(_) => {
+                        let _ = self.apply_cmd_result(crate::command::CmdResult::Cancel);
+                    }
+                    None => {}
+                }
+            }
+            // Esc or ✕ on the text style question changes the style, as Yes.
+            Some(MTextDialog) => {
+                if let Some(dialog) = self.mtext_ui.mtext_dialog.take() {
+                    self.mtext_style_question_closed(dialog);
+                }
+            }
+            // Cancel drops the typed value; the cell keeps its value and type.
+            Some(TableCellEntry) => self.table_edit_ui.table_cell_entry = None,
+            Some(HatchBoundaryWarning) => self.close_hatch_boundary_warning(),
+            Some(TdsMissingMap) => {
+                if !self.dialogs.import_dialogs.tds_maps.is_empty() {
+                    self.dialogs.import_dialogs.tds_maps.remove(0);
+                }
+            }
+            Some(XrefAttach) => self.xref_ui.xref_attach = None,
+            Some(WriteBlock) => self.dialogs.wblock = None,
+            Some(Hyperlink) => {
+                self.hyperlink_dialog.hyperlink_editor_handles.clear();
+                self.hyperlink_dialog.hyperlink_editor_block = None;
+                self.hyperlink_dialog.hyperlink_editor_url.clear();
+                self.hyperlink_dialog.hyperlink_editor_description.clear();
+                self.hyperlink_dialog.hyperlink_editor_mixed = false;
+                self.hyperlink_dialog.hyperlink_editor_dirty = false;
+                self.hyperlink_dialog.hyperlink_options = Default::default();
+            }
+            Some(LayerStateEditor) => self.layer_manager.layer_state.close_editor(),
+            Some(PluginDialog) => self.plugins.plugin_dialog_state = None,
+            Some(Recovery) => self.file_jobs.recovery_report = None,
             _ => {}
         }
         // The tool that opened this dialog is done with it now. Keep the
@@ -196,14 +720,694 @@ impl OpenCADStudio {
         if self.tabs[self.active_tab].active_cmd.is_none() {
             self.ribbon.deactivate_tool();
         }
-        self.active_modal = None;
+        // A child of Options closes back to Options.
+        let child = self.options_dialog.options_child.take();
+        self.active_modal = match child.is_some() && child == self.active_modal {
+            true => Some(Options),
+            false => None,
+        };
         // Recentre / reset the size of the next dialog and drop any drag.
         self.reset_modal_geometry();
+        if back_to_surface {
+            self.active_modal = Some(CreateSurface);
+        }
+        if back_to_traverse {
+            self.active_modal = Some(TraverseAdjust);
+        }
+        if back_to_grading {
+            self.active_modal = Some(Grading);
+        }
+        if grading_surface_closed {
+            self.grading_resume();
+        }
+        // A 3D Studio import that just ran (or is stopped from its
+        // material window) reports each texture map it did not find.
+        if !self.dialogs.import_dialogs.tds_maps.is_empty() {
+            self.active_modal = Some(TdsMissingMap);
+        }
+    }
+
+    /// Fire the focus-sweep once when a property field is active, so a
+    /// click-away that moved focus off the field (viewport, toolbar, command
+    /// line) clears the active-row highlight. Idle (`Task::none()`) unless a
+    /// field is active, and the sweep itself keeps the marker whenever the
+    /// active field still holds focus — re-firing it on unrelated messages is
+    /// cheap and safe.
+    fn sync_active_field_if_any(&self) -> Task<Message> {
+        if self.tabs[self.active_tab].properties.active_field.is_some() {
+            crate::ui::properties::sync_active_field_task()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// The drawing in front changed since the plugins were last told (API
+    /// v65): tell them which tab is in front now. Checked at the message
+    /// boundary, so a tab switch is announced once, whichever way it was made.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn notify_plugins_tab_activated(&mut self) {
+        let tab_id = self.tabs[self.active_tab].id;
+        if self.plugin_ui.last_plugin_tab_in_front == Some(tab_id) {
+            return;
+        }
+        self.plugin_ui.last_plugin_tab_in_front = Some(tab_id);
+        self.end_typing_in_plugin_panels();
+        crate::plugin::v4_support::publish_tab_activated(tab_id);
+    }
+
+    /// A layer of the drawing in front changed, or another layout came in
+    /// front, whose viewports may show other layers. Another drawing in front
+    /// is no change of a layer: `TabActivated` tells of that.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn notify_plugins_layers_changed(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let tab = &self.tabs[self.active_tab];
+        let mut state = rustc_hash::FxHasher::default();
+        tab.scene.session.current_layout.hash(&mut state);
+        for layer in tab.scene.session.document.layers.iter() {
+            let flags = &layer.flags;
+            (&layer.name, flags.off, flags.frozen, flags.locked).hash(&mut state);
+        }
+        let now = (tab.id, state.finish());
+        let before = self.plugin_ui.last_plugin_layers.replace(now);
+        if before.is_some_and(|(id, state)| id == now.0 && state != now.1) {
+            crate::plugin::v4_support::publish_layers_changed(now.0);
+        }
+    }
+
+    /// A plugin panel came on screen or left it (closed, behind another pallet,
+    /// on a folded edge, no drawing in front): tell the plugin that owns it, so
+    /// it does no work for a panel nobody sees. Checked at the message
+    /// boundary, so each change is told once, whichever way it was made.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn notify_plugins_panels_on_screen(&mut self) {
+        let on_screen: std::collections::BTreeSet<String> = self
+            .plugins
+            .plugin_panel_ids
+            .iter()
+            .map(|(panel_id, number)| (panel_id, crate::ui::dock::PanelId::Plugin(*number)))
+            .filter(|(_, id)| self.dock_panel_visible(*id) && self.dock_panel_on_screen(*id))
+            .map(|(panel_id, _)| panel_id.clone())
+            .collect();
+        if on_screen == self.plugin_ui.plugin_panels_on_screen {
+            return;
+        }
+        let before = std::mem::replace(&mut self.plugin_ui.plugin_panels_on_screen, on_screen);
+        for panel_id in before.symmetric_difference(&self.plugin_ui.plugin_panels_on_screen) {
+            let owner = self.plugin_panels.get(panel_id).and_then(|panel| panel.owner_plugin_id.as_deref());
+            if let Some(owner) = owner {
+                crate::plugin::v4_support::publish_panel_on_screen(
+                    owner,
+                    panel_id.clone(),
+                    !before.contains(panel_id),
+                );
+            }
+        }
+    }
+
+    /// The user picked other objects or another drawing: a plugin panel that
+    /// shows them now shows their values, not what was typed for the last ones.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn end_typing_in_plugin_panels(&mut self) {
+        for panel in self.plugin_panels.values_mut() {
+            panel.end_typing();
+        }
+    }
+
+    /// Emit `SelectionChangedV4` to V4 plugins when the active tab's selection
+    /// set actually changed since the last broadcast.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn notify_plugins_selection_changed(&mut self) {
+        if self.active_tab >= self.tabs.len() {
+            return;
+        }
+        let i = self.active_tab;
+        let tab_id = self.tabs[i].id;
+        let fingerprint = self.tabs[i].scene.selection_fingerprint();
+        let key = (tab_id, fingerprint);
+        if self.plugin_ui.last_plugin_selection == Some(key) {
+            return;
+        }
+        self.plugin_ui.last_plugin_selection = Some(key);
+        self.end_typing_in_plugin_panels();
+        let revision = self.bump_selection_revision(tab_id);
+        let handles = self.tabs[i].scene.selected_handles_in_order();
+        let document = &self.tabs[i].scene.session.document;
+        let (contextual, on) = crate::plugin::registry::plugin_context_tabs(
+            &self.plugin_ui.disabled_plugins,
+            handles
+                .iter()
+                .filter_map(|handle| document.get_entity(*handle)),
+        );
+        self.ribbon.set_plugin_contextual(contextual);
+        self.ribbon.set_plugin_context(on);
+        // Stage S07: the declared commands' buttons follow the same
+        // selection — a command with `applies_to` kinds is enabled exactly
+        // while the selection carries one of them.
+        crate::plugin::bindings::refresh_declared_command_tools(self);
+        // Per-endpoint API routing (v22): digest to v22+ runners, the exact
+        // legacy streams (v4..v21 handle list; plain below v4) to older ones.
+        crate::plugin::v4_support::publish_selection_changed_versioned(
+            tab_id,
+            handles.clone(),
+            revision,
+            true,
+        );
+        self.control_record_selection_event(&handles);
+    }
+
+    /// The revision the selection of `tab_id` was last announced with.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn selection_revision(&self, tab_id: u64) -> u64 {
+        let revisions = &self.selection_ui.selection_revision_by_tab;
+        revisions.get(&tab_id).copied().unwrap_or(0)
+    }
+
+    /// Next monotonic selection revision for `tab_id`, used by the v22
+    /// `SelectionChangedDigest` so workers can order/dedup results.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn bump_selection_revision(&mut self, tab_id: u64) -> u64 {
+        let entry = self
+            .selection_ui
+            .selection_revision_by_tab
+            .entry(tab_id)
+            .or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    /// Refresh the shared V4 document after built-in geometry edits. Plugin
+    /// writes publish through HostSession immediately; the fingerprint avoids
+    /// sending a duplicate notification at this message boundary.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn notify_plugins_document_changed(&mut self) {
+        if self.active_tab >= self.tabs.len() {
+            return;
+        }
+        self.notify_plugins_tab_activated();
+        self.notify_plugins_panels_on_screen();
+        self.notify_plugins_layers_changed();
+        let tab = &self.tabs[self.active_tab];
+        let epoch = tab.scene.epochs.document_epoch();
+        let key = (tab.id, epoch);
+        if self.plugin_ui.last_plugin_document == Some(key) {
+            return;
+        }
+        self.plugin_ui.last_plugin_document = Some(key);
+        crate::plugin::v4_support::publish_drawing_changed(tab.id, epoch);
+        // Publish/correlate the shared snapshot FIRST: the delta below cites
+        // exactly the (version, generation) this call published, so a plugin
+        // can never be told a snapshot state that was not (or is no longer)
+        // the live one. A failed publication is logged, not ignored (P1-18) —
+        // the delta then claims NO snapshot and sets `full_refresh_required`.
+        let snapshot_result = crate::plugin::v4_support::publish_document_view_v4(
+            tab.id,
+            &tab.scene.session.document,
+        );
+        let (snapshot, snapshot_failed) = match &snapshot_result {
+            Ok(snapshot) => (snapshot.clone(), false),
+            Err(e) => {
+                eprintln!("[host] V4 document view failed to publish: {e}");
+                (None, true)
+            }
+        };
+        // Same guarded boundary, second surface (API v9): the plain
+        // `DocumentChanged` carries the settled geometry epoch to every
+        // loaded native plugin through `BuiltinPlugin::on_notification`.
+        crate::plugin::v4_support::publish_document_changed(epoch);
+        // API v27 exact delta + legacy v13 dirty regions, one publication
+        // per endpoint: pre-27 plugins keep the byte-identical Regions
+        // stream (the sets deliberately degrade to empty at this built-in
+        // boundary — "walk everything"), v27+ plugins receive the exact
+        // categorized delta instead.
+        let tab = &mut self.tabs[self.active_tab];
+        tab.plugin_dirty_overflow = true;
+        let fresh = tab.take_document_boundary(snapshot, snapshot_failed);
+        crate::plugin::v4_support::publish_document_delta(
+            tab.id,
+            epoch,
+            fresh,
+        );
+    }
+
+    /// Announce that a whole document became resident in the active tab —
+    /// opened from file, created from a template, or loaded by a system open
+    /// (API v9). Each tab carries its own pending flag, set only when its
+    /// content is wholesale replaced, so neither an edit nor a tab switch can
+    /// fire it twice and a reload fires it exactly once. Part of the same
+    /// post-message boundary as the selection and document dispatches: runs
+    /// after the mutation settles and pending history scopes closed, never
+    /// inside history replay or interactive picking.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn notify_plugins_document_opened(&mut self) {
+        if self.active_tab >= self.tabs.len() {
+            return;
+        }
+        let i = self.active_tab;
+        if self.tabs[i].is_start {
+            return;
+        }
+        if !std::mem::take(&mut self.tabs[i].document_opened_pending) {
+            return;
+        }
+        crate::plugin::v4_support::publish_document_opened(self.tabs[i].id);
+    }
+
+    fn trim_inactive_drawing_views(&mut self, previous: Option<u64>) {
+        let active_bytes = self.tabs.get(self.active_tab)
+            .map_or(0, |tab| tab.scene.retained_view_bytes());
+        let mut remaining = crate::scene::IDLE_CPU_VIEW_BUDGET.saturating_sub(active_bytes);
+        // Keep the view just left first. Other inactive tabs share what's
+        // left of the allowance rather than each having a full allowance.
+        let active = self.active_tab;
+        let mut inactive: Vec<_> = self.tabs.iter_mut().enumerate()
+            .filter(|(index, tab)| *index != active && !tab.is_start)
+            .collect();
+        inactive.sort_by_key(|(_, tab)| Some(tab.id) != previous);
+        for (_, tab) in inactive {
+            let bytes = tab.scene.retained_view_bytes();
+            if bytes > remaining {
+                tab.scene.discard_idle_view_caches();
+            } else {
+                remaining -= bytes;
+            }
+        }
     }
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
+        crate::sys::startup_times::update_tick();
+        // Whatever makes another document active (switching, opening,
+        // creating or closing a tab), the contextual ribbon tab follows that
+        // document's selection.
+        let before = self.tabs.get(self.active_tab).map(|tab| tab.id);
+        // A cursor position does not change drawing-wide ribbon variables.
+        // Keep FRAME/UOSNAP/ATTMODE sync for edits, input and tab changes,
+        // not for every mouse packet in a dense scene.
+        let inner_msg = unwrap_doc_window(&msg);
+        let pointer_motion = matches!(
+            inner_msg,
+            Message::Viewport(ViewportMsg::Move(_))
+                | Message::Pane(PaneMsg::Move(_, _))
+                | Message::ViewCube(ViewCubeMsg::CursorMoved(..))
+        );
+        // A click in the drawing or typing a command hands the keys back
+        // from the Layer manager's table and the panel lists.
+        if matches!(
+            inner_msg,
+            Message::Viewport(ViewportMsg::LeftPressAt(_))
+                | Message::Viewport(ViewportMsg::LayoutPressAt { .. })
+                | Message::Viewport(ViewportMsg::LeftPress)
+                | Message::Pane(PaneMsg::Press(_))
+                | Message::Pane(PaneMsg::PressAt(..))
+                | Message::CommandInput(_)
+                | Message::CommandLine(CommandLineMsg::AppendChar(_))
+        ) {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.layers.keys_active = false;
+            }
+            self.xref_ui.xref_manager.keys_active = false;
+            self.palettes.files_palette.keys_active = false;
+            self.panel_lists_release_keys();
+            // A click in the drawing between commands takes the next
+            // command's keys back from a clicked command line (#5757).
+            if !matches!(inner_msg, Message::CommandInput(_) | Message::CommandLine(_))
+                && self.tabs[self.active_tab].active_cmd.is_none()
+            {
+                self.command_line.claimed = false;
+            }
+        }
+        // The attribute editor checks a field as the cursor leaves it.
+        if let Some(task) = self.attr_editor_leave_check(&msg) {
+            return task;
+        }
+        let from_options = self.active_modal == Some(super::ModalKind::Options);
+        // The viewport chip's outline switch can vanish under a resting
+        // pointer (another document or layout, a viewport count change, a
+        // narrower window); a removed mouse_area sends no exit, so its hover
+        // ends here.
+        let outline_switch_before = self.outline_switch_hover.then(|| {
+            (
+                matches!(
+                    &msg,
+                    Message::Window(WindowMsg::Resized(..))
+                        | Message::OsWindow(OsWindowMsg::Resized(..))
+                ),
+                self.outline_switch_key(),
+            )
+        });
+        let list_before = self.panel_list_with_keys();
+        let mut task = self.update_message(msg);
+        self.settle_tool_palette_layer();
+        self.settle_panel_list_keys(list_before);
+        // The 2D lock (PLANLOCK) checks the view once the message is handled.
+        self.enforce_plan_lock();
+        task = Task::batch([task, self.ask_about_servers(), self.scroll_plugin_lists()]);
+        // A selection or a refresh in the Xref Manager asked for a preview:
+        // it decodes on a worker.
+        if let Some(request) = self.xref_ui.xref_manager.take_preview_request() {
+            let read = self.read_xref_manager_preview_with(
+                request,
+                crate::ui::window::xref_manager::read_preview,
+            );
+            task = Task::batch([task, read]);
+        }
+        if let Some((resized, key)) = outline_switch_before {
+            if resized || self.outline_switch_key() != key {
+                self.outline_switch_hover = false;
+            }
+        }
+        self.refresh_layer_counts();
+        self.ribbon.constraint_annotational = self.constraint_ui.constraint_form_annotational;
+        if !pointer_motion {
+            self.ribbon.palettes_on = crate::ui::ribbon::widgets::PALETTE_COMMANDS
+                .map(|(_, panel)| self.dock_panel_wanted(panel));
+            self.refresh_ribbon_toggles();
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let notices = std::mem::take(&mut tab.scene.annotation_edits.center_notices);
+            for notice in notices {
+                self.command_line.push_output(&notice);
+            }
+            for notice in std::mem::take(&mut tab.scene.view_marks.notices) {
+                self.command_line.push_info(&notice);
+            }
+            tab.scene.watch_civil_followers();
+            for left in std::mem::take(&mut tab.scene.civil_follow.notices) {
+                self.command_line.push_error(&match left.reason {
+                    None => crate::tf!("Corridor {} is out of date: it keeps the sections the drawing holds, because rebuilding it here would lose some of them.", left.name),
+                    Some(reason) => crate::tf!("Corridor {} was not rebuilt: {}.", left.name, reason),
+                });
+            }
+            for failed in std::mem::take(&mut tab.scene.composite_rebuilds.notices) {
+                self.command_line.push_error(&crate::tf!(
+                    "Composite surface \"{}\" was not updated and keeps its old shape: {}.",
+                    failed.name,
+                    failed.reason
+                ));
+            }
+        }
+        self.refresh_surface_explorer();
+        // A window opened from Options (shortcuts, aliases, a colour, units,
+        // plot, plugins) is its child: closing it comes back to Options.
+        if from_options
+            && self.active_modal.is_some()
+            && self.active_modal != Some(super::ModalKind::Options)
+        {
+            self.options_dialog.options_child = self.active_modal;
+        } else if self.options_dialog.options_child.is_some()
+            && self.active_modal != self.options_dialog.options_child
+        {
+            // It closed some other way (OK, Apply): Options comes back too.
+            self.options_dialog.options_child = None;
+            if self.active_modal.is_none() {
+                self.active_modal = Some(super::ModalKind::Options);
+                self.reset_modal_geometry();
+            }
+        }
+        // What a message changed is only known while it is handled, also when
+        // it returned early.
+        self.block_dialogs.block_palette.change_hint = Default::default();
+        // A dock change leaves the drawing where it was on screen, and the
+        // viewport's size follows dock and window changes at once.
+        self.dock_keep_view();
+        self.sync_view_frame_rows();
+        // Thumbnails the block palette asked for are read in the background.
+        task = Task::batch([task, self.palette_thumbnail_task()]);
+        // A script waiting on an open or a save goes on once it is done,
+        // however that open or save ended.
+        if self.scripts.script_paused && !self.script_busy() {
+            self.scripts.script_paused = false;
+            task = Task::batch([task, Task::done(Message::Script(ScriptMsg::Pump))]);
+        }
+        self.restore_dynamic_ucs_after_command();
+        self.sync_block_visibility_display();
+        for tab in &mut self.tabs {
+            let handles = tab
+                .active_cmd
+                .as_ref()
+                .and_then(|command| command.preview_extras())
+                .map(|extras| extras.highlighted_entities())
+                .unwrap_or_default();
+            tab.scene.set_command_highlights(&handles);
+            tab.scene.refresh_followed_sources();
+        }
+        if self.tabs.get(self.active_tab).map(|tab| tab.id) != before {
+            self.sync_underlay_tab();
+            self.trim_inactive_drawing_views(before);
+        }
+        if !pointer_motion {
+            self.sync_frame_dropdown();
+        }
+        let block_editing = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.active_block_edit.is_some());
+        let testing = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.block_test.is_some());
+        if testing {
+            self.ribbon.set_block_editing(false);
+            self.ribbon.set_block_testing(true);
+        } else {
+            self.ribbon.set_block_testing(false);
+            self.ribbon.set_block_editing(block_editing);
+        }
+        let cells_picked = !testing
+            && !block_editing
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| tab.scene.session.selection_set.table_cells.is_some());
+        self.ribbon.set_table_cell_context(cells_picked);
+        // The Text Editor tab follows the in-place text editor, the Hatch
+        // tab the running hatch command or the one selected hatch.
+        if !pointer_motion {
+            // The Layout tab comes first: the tabs a selection or an editor
+            // opens go over it.
+            self.sync_layout_tab(testing || block_editing);
+            self.sync_text_editor_ribbon();
+            let blocked = testing
+                || block_editing
+                || cells_picked
+                || crate::ui::ribbon::text_editor::open();
+            self.sync_hatch_ribbon(blocked);
+            // The Image tab follows a selection of raster images only.
+            self.sync_image_tab(blocked);
+        }
+        // The ribbon light follows the pane that is actually rendered, so a
+        // session ending, a clean screen or another tab closes the light with it.
+        self.ribbon.show_parameters_manager =
+            self.dock_panel_visible(crate::ui::dock::PanelId::ParametersManager);
+        self.ribbon.show_authoring_palettes =
+            self.dock_panel_visible(crate::ui::dock::PanelId::AuthoringPalettes);
+        self.ribbon.show_tool_palettes =
+            self.dock_panel_visible(crate::ui::dock::PanelId::ToolPalettes);
+        self.ribbon.show_viewport_highlight = self.theme.model_space.viewport_hover_highlight;
+        task
+    }
+
+    /// What decides whether the viewport chip with its outline switch is on
+    /// screen: the document, its layout and the number of model viewports.
+    fn outline_switch_key(&self) -> Option<(u64, String, usize)> {
+        self.tabs.get(self.active_tab).map(|tab| {
+            (
+                tab.id,
+                tab.scene.session.current_layout.clone(),
+                tab.scene.view_state.model_tiles.borrow().len(),
+            )
+        })
+    }
+
+    /// A dynamic UCS lasts for the command that set it: once that tab's
+    /// command has ended, the UCS it replaced comes back.
+    fn restore_dynamic_ucs_after_command(&mut self) {
+        let Some((tab_id, _)) = self.drafting_settings.dynamic_ucs_restore else {
+            return;
+        };
+        let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            self.drafting_settings.dynamic_ucs_restore = None;
+            return;
+        };
+        if self.tabs[i].active_cmd.is_some() {
+            return;
+        }
+        if let Some((_, saved)) = self.drafting_settings.dynamic_ucs_restore.take() {
+            self.tabs[i].active_ucs = saved;
+            self.tabs[i].sync_ucs_to_scene();
+        }
+    }
+
+    /// The Frames list on the ribbon shows the active drawing's frame state
+    /// (FRAME), however it was changed: the list, a command, undo or another
+    /// drawing.
+    fn sync_frame_dropdown(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab).filter(|tab| !tab.is_start) else {
+            return;
+        };
+        let current = match crate::scene::frame::master_mode(
+            &tab.scene.session.document,
+            self.prefs.image_frame,
+        ) {
+            0 => "FRAMES0",
+            1 => "FRAMES1",
+            2 => "FRAMES2",
+            _ => "FRAMES3",
+        };
+        self.ribbon.set_dropdown_current("FRAMES_DROPDOWN", current);
+        let uosnap = match crate::scene::model::pdf_vector::uosnap() {
+            0 => "UOSNAP0",
+            1 => "UOSNAP1",
+            _ => "UOSNAP2",
+        };
+        self.ribbon.set_dropdown_current("UOSNAP_DROPDOWN", uosnap);
+        let attmode = match tab.scene.session.document.header.attribute_visibility {
+            0 => "ATTMODE0",
+            2 => "ATTMODE2",
+            _ => "ATTMODE1",
+        };
+        self.ribbon
+            .set_dropdown_current("ATTMODE_DROPDOWN", attmode);
+        // Annotate > Text: TEXTSIZE (unless it is being typed in) and
+        // TEXTLAYER.
+        if !self.ribbon.text_height_editing {
+            self.ribbon.text_height =
+                crate::modules::annotate::text_height_label(&tab.scene.session.document.header);
+        }
+        self.ribbon.text_layer =
+            crate::io::drawing_variable(&tab.scene.session.document, "TEXTLAYER")
+                .unwrap_or_default();
+        self.ribbon.dim_layer =
+            crate::io::drawing_variable(&tab.scene.session.document, "DIMLAYER")
+                .filter(|layer| layer.trim() != ".")
+                .unwrap_or_default();
+        self.ribbon.mleader_layer =
+            crate::io::drawing_variable(&tab.scene.session.document, "MLEADERLAYER")
+                .filter(|layer| layer.trim() != ".")
+                .unwrap_or_default();
+        self.ribbon.center_layer = tab.scene.centerline_settings().layer;
+        if self.ribbon.center_layer.trim() == "." {
+            self.ribbon.center_layer.clear();
+        }
+    }
+
+    /// An arrow key in the list of the open dialog. `None` when the dialog
+    /// has no list keys, or the key is not one of its keys: the key then goes
+    /// on to the modal key filter.
+    fn modal_list_arrow(&mut self, msg: &Message) -> Option<Task<Message>> {
+        if self.active_modal == Some(super::ModalKind::CompositeSurface) {
+            return self.composite_surface_arrow(msg);
+        }
+        let (direction, shift) = list_arrow(msg)?;
+        match (self.active_modal?, direction, shift) {
+            (kind, ArrowKey::Up | ArrowKey::Down, false) if self.has_style_list_keys(kind) => {
+                Some(self.style_list_arrow(kind, direction))
+            }
+            (super::ModalKind::LinetypeManager, ArrowKey::Up, false) => {
+                Some(self.linetype_list_step(false))
+            }
+            (super::ModalKind::LinetypeManager, ArrowKey::Down, false) => {
+                Some(self.linetype_list_step(true))
+            }
+            (
+                super::ModalKind::AttMan
+                | super::ModalKind::AttributeEditor
+                | super::ModalKind::BlockCycleOrder
+                | super::ModalKind::BlockVisibility
+                | super::ModalKind::BlockEditPicker,
+                ArrowKey::Up | ArrowKey::Down,
+                false,
+            ) => Some(self.block_list_step(direction)),
+            (super::ModalKind::PointStyle, direction, false) => {
+                Some(self.point_style_arrow(direction))
+            }
+            (super::ModalKind::LayerStateManager, ArrowKey::Up | ArrowKey::Down, false) => {
+                Some(self.layer_state_list_step(direction))
+            }
+            (super::ModalKind::LayoutManager, ArrowKey::Up | ArrowKey::Down, false) => {
+                Some(self.layout_manager_list_step(direction))
+            }
+            (super::ModalKind::Rename, ArrowKey::Up | ArrowKey::Down, false) => {
+                Some(self.rename_list_step(direction))
+            }
+            (super::ModalKind::Plotstyle, ArrowKey::Up | ArrowKey::Down, false) => {
+                Some(self.plotstyle_list_step(direction))
+            }
+            (
+                kind @ (super::ModalKind::FindReplace
+                | super::ModalKind::Cui
+                | super::ModalKind::PluginManager
+                | super::ModalKind::PointGroup
+                | super::ModalKind::Spell
+                | super::ModalKind::SurfaceList
+                | super::ModalKind::ViewTemplates),
+                ArrowKey::Up | ArrowKey::Down,
+                false,
+            ) => Some(self.tool_list_step(kind, direction)),
+            (super::ModalKind::AnnoObjectScale, ArrowKey::Up | ArrowKey::Down, shift) => {
+                Some(self.anno_object_arrow(direction, shift))
+            }
+            _ => None,
+        }
+    }
+
+    fn update_message(&mut self, msg: Message) -> Task<Message> {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            crate::entities::common::set_unit_context(
+                crate::entities::common::UnitContext::from_header(
+                    &tab.scene.session.document.header,
+                ),
+            );
+        }
+        self.follow_view_spacing();
+        // `$name`, `ans` and `getvar(...)` in typed values read QuickCalc and the
+        // drawing through these lookups.
+        self.refresh_entry_lookups();
+        self.control_observe_user_message(&msg);
         let perf_started = crate::perf::enabled().then(Instant::now);
         let perf_label = perf_message_label(&msg);
+        let perf_other_variant =
+            (perf_started.is_some() && perf_label == "other").then(|| perf_variant_name(&msg));
+        // Keep the stable tab id because dispatch may switch or close tabs.
+        let perf_edit_before = perf_started.map(|started| {
+            let tab = &self.tabs[self.active_tab];
+            (started, tab.id, tab.scene.epochs.geometry_epoch)
+        });
+        // The Select Color panel can open on top of another dialog, so it
+        // takes the keyboard first: Esc cancels, Enter confirms, the arrows
+        // walk the index palette, and every other keystroke is swallowed.
+        if self.colors.color_picker.is_some() {
+            use crate::ui::color_select::ColorPickerMsg;
+            match &msg {
+                Message::CommandLine(CommandLineMsg::Escape) => {
+                    return self.update(Message::ColorPicker(ColorPickerMsg::Cancel));
+                }
+                Message::CommandLine(CommandLineMsg::Finalize) => {
+                    return self.update(Message::ColorPicker(ColorPickerMsg::Ok));
+                }
+                Message::Shortcut(ShortcutMsg::Pressed(key)) => match key.rsplit('+').next() {
+                    Some("ESCAPE") => {
+                        return self.update(Message::ColorPicker(ColorPickerMsg::Cancel));
+                    }
+                    Some("ENTER" | "RETURN") => {
+                        return self.update(Message::ColorPicker(ColorPickerMsg::Ok));
+                    }
+                    Some("TAB") => {
+                        return crate::ui::color_select::picker::focus_step(
+                            !key.contains("SHIFT+"),
+                        );
+                    }
+                    _ => {}
+                },
+                Message::ArrowKeyPressed { direction, .. } => {
+                    return self.update(Message::ColorPicker(ColorPickerMsg::Arrow(*direction)));
+                }
+                _ => {}
+            }
+            if is_modal_blocked_key_msg(&msg) {
+                return Task::none();
+            }
+        }
         // A modal dialog must capture the keyboard the same way it already
         // captures the mouse. Otherwise keystrokes from the global key
         // subscription leak past the modal into the command line and fire as
@@ -211,66 +1415,587 @@ impl OpenCADStudio {
         // closes it and every other keystroke-derived message is swallowed;
         // the modal's own text fields keep working because they emit their own
         // (non-blocked) messages. (#126)
-        if self.active_modal.is_some() {
-            if matches!(msg, Message::CommandEscape)
-                || matches!(&msg, Message::ShortcutPressed(key) if key.rsplit('+').next() == Some("ESCAPE"))
+        self.note_style_list_keys(&msg);
+        if let Some(task) = self.modal_list_arrow(&msg) {
+            return task;
+        }
+        // F3 and Shift+F3 do nothing while the Customize window is open.
+        if self.active_modal == Some(super::ModalKind::Cui)
+            && matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key))
+                if matches!(key.as_str(), "F3" | "SHIFT+F3"))
+        {
+            return Task::none();
+        }
+        // Esc while a toolbar is dragged puts it back where it was, and
+        // closes an open flyout.
+        if self.toolbars_ui.open_flyout.is_some()
+            && (matches!(msg, Message::CommandLine(CommandLineMsg::Escape))
+                || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key)) if key.rsplit('+').next() == Some("ESCAPE")))
+        {
+            return self.update_toolbars(crate::ui::toolbars::Msg::FlyoutClose);
+        }
+        if self.toolbars_ui.gesture.is_some()
+            && (matches!(msg, Message::CommandLine(CommandLineMsg::Escape))
+                || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key)) if key.rsplit('+').next() == Some("ESCAPE")))
+        {
+            return self.update_toolbars(crate::ui::toolbars::Msg::Cancel);
+        }
+        if let Some(kind) = self.active_modal {
+            // Tab and Shift+Tab move between the dialog's text fields; the
+            // key is not swallowed with the other shortcuts below.
+            if let Message::Shortcut(ShortcutMsg::Pressed(key)) = &msg {
+                if matches!(key.as_str(), "TAB" | "SHIFT+TAB") {
+                    return crate::ui::modal::dialog_focus_step(kind, key == "TAB");
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.active_modal == Some(super::ModalKind::DocxDrop)
+                && (matches!(
+                    &msg,
+                    Message::CommandLine(CommandLineMsg::Submit | CommandLineMsg::Finalize)
+                ) || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key))
+                    if matches!(key.as_str(), "ENTER" | "RETURN")))
             {
+                return self.choose_docx_drop(true);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.active_modal == Some(super::ModalKind::SpreadsheetDrop)
+                && (matches!(
+                    &msg,
+                    Message::CommandLine(CommandLineMsg::Submit | CommandLineMsg::Finalize)
+                ) || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key))
+                    if matches!(key.as_str(), "ENTER" | "RETURN")))
+            {
+                return self.choose_spreadsheet_drop(false);
+            }
+            // Customize: Enter imports what is ticked. Its other dialogs have
+            // a field that takes Enter itself.
+            if kind == super::ModalKind::Cui
+                && (matches!(msg, Message::CommandLine(CommandLineMsg::Submit))
+                    || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key)) if key == "ENTER"))
+                && self.cui_editor.as_ref().is_some_and(|state| {
+                    use crate::ui::window::cui_editor::Dialog;
+                    matches!(state.dialog, Some(Dialog::Import(_)))
+                })
+            {
+                return self.update_cui_editor(crate::ui::window::cui_editor::Msg::DialogOk);
+            }
+            if self.active_modal == Some(super::ModalKind::Unsaved) {
+                let letter = match &msg {
+                    Message::CommandLine(CommandLineMsg::AppendChar(s))
+                        if s.chars().count() == 1 =>
+                    {
+                        s.chars().next().map(|c| c.to_ascii_uppercase())
+                    }
+                    Message::Shortcut(ShortcutMsg::Pressed(key)) if key.len() == 1 => {
+                        key.chars().next()
+                    }
+                    // Enter takes the default answer, Save.
+                    Message::CommandLine(CommandLineMsg::Submit) => Some('S'),
+                    Message::Shortcut(ShortcutMsg::Pressed(key)) if key == "ENTER" => Some('S'),
+                    _ => None,
+                };
+                // In the quit list Enter applies the ticks as they are.
+                let enter = matches!(&msg, Message::CommandLine(CommandLineMsg::Submit))
+                    || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key)) if key == "ENTER");
+                let answer = match letter {
+                    Some('S') if enter && self.quit_list_shown() => {
+                        Some(Message::UnsavedDialog(UnsavedDialogMsg::Apply))
+                    }
+                    Some('S') => Some(Message::UnsavedDialog(UnsavedDialogMsg::Save)),
+                    Some('N') => Some(Message::UnsavedDialog(UnsavedDialogMsg::Discard)),
+                    Some('C') => Some(Message::UnsavedDialog(UnsavedDialogMsg::Cancel)),
+                    _ => None,
+                };
+                if let Some(answer) = answer {
+                    return self.update(answer);
+                }
+            }
+            if matches!(msg, Message::CommandLine(CommandLineMsg::Escape))
+                || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key)) if key.rsplit('+').next() == Some("ESCAPE"))
+            {
+                // A question or short form open in the dialog takes Escape
+                // first: it closes, and the next Escape closes the dialog.
+                if let Some(cancel) = self.dialog_escape_answer(kind) {
+                    return self.update(cancel);
+                }
+                // Customize: Esc closes its open dialog or menu first; the
+                // next Esc closes the window.
+                if self.active_modal == Some(super::ModalKind::Cui) {
+                    if let Some(state) = self.cui_editor.as_ref() {
+                        let close = if state.dialog.is_some() {
+                            Some(crate::ui::window::cui_editor::Msg::Dialog(None))
+                        } else if state.tree_menu.is_some() || state.add_menu {
+                            Some(crate::ui::window::cui_editor::Msg::MenuClose)
+                        } else if state.list.is_some() {
+                            Some(crate::ui::window::cui_editor::Msg::List(None))
+                        } else {
+                            None
+                        };
+                        if let Some(close) = close {
+                            return self.update_cui_editor(close);
+                        }
+                        // On the keys and aliases pages it first takes out a
+                        // new row that is not finished.
+                        use crate::ui::window::cui_editor::Node;
+                        match state.node {
+                            Node::Aliases if self.alias_editor.alias_pending_add => {
+                                return self.update(Message::Alias(AliasMsg::EditorDraftCancel));
+                            }
+                            Node::Keyboard if self.shortcut_editor.shortcut_pending_add => {
+                                return self
+                                    .update(Message::Shortcut(ShortcutMsg::CaptureCancel));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if self.active_modal == Some(super::ModalKind::BlockDefinition) {
+                    if let Some(ref mut state) = self.block_dialogs.block_definition {
+                        if state.confirm_redefine.is_some() {
+                            state.confirm_redefine = None;
+                            return Task::none();
+                        }
+                        if state.error_message.is_some() {
+                            state.error_message = None;
+                            return Task::none();
+                        }
+                    }
+                }
+                if self.active_modal == Some(super::ModalKind::WriteBlock) {
+                    if let Some(ref mut state) = self.dialogs.wblock {
+                        if state.error_message.is_some() {
+                            state.error_message = None;
+                            return Task::none();
+                        }
+                    }
+                }
+                // Esc closes an open date field's calendar first; the next
+                // Esc closes the dialog (and drops what was typed).
+                if self.active_modal == Some(super::ModalKind::PluginDialog)
+                    && (self
+                        .plugins
+                        .plugin_dialog_state
+                        .as_mut()
+                        .is_some_and(|state| state.open_calendar.take().is_some())
+                        || self.escape_closed_a_calendar())
+                {
+                    return Task::none();
+                }
+                // Likewise a field that reports Enter, such as a search field:
+                // Esc empties it first, and the plugin hears of it.
+                if self.active_modal == Some(super::ModalKind::PluginDialog) {
+                    let state = self.plugins.plugin_dialog_state.as_ref();
+                    if let Some(id) = state.and_then(|state| state.field_to_empty()) {
+                        return self.update(Message::PluginDialog(PluginDialogMsg::TextChange(id, String::new())));
+                    }
+                }
                 return self.update(Message::CloseModal);
+            }
+            // Enter presses the dialog's default button.
+            if matches!(msg, Message::CommandLine(CommandLineMsg::Finalize))
+                || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key)) if matches!(key.rsplit('+').next(), Some("ENTER" | "RETURN")))
+            {
+                return match self.dialog_enter_answer(kind) {
+                    Some(answer) => self.update(answer),
+                    None => Task::none(),
+                };
+            }
+            // The help key opens the page of the dialog that is up.
+            if let Message::Shortcut(ShortcutMsg::Pressed(key)) = &msg {
+                if self
+                    .shortcut_editor
+                    .shortcut_bindings
+                    .get(key)
+                    .is_some_and(|action| action.eq_ignore_ascii_case("HELP"))
+                {
+                    let topic = self.help_context();
+                    return self.open_help(topic.as_deref());
+                }
             }
             if is_modal_blocked_key_msg(&msg) {
                 return Task::none();
             }
         }
-        let task = self.update_inner(msg);
+        // Tab in a Properties field applies it and moves to the next field
+        // (Shift+Tab: the previous one) instead of cycling Dynamic Input.
+        if let Message::Shortcut(ShortcutMsg::Pressed(key)) = &msg {
+            if matches!(key.as_str(), "TAB" | "SHIFT+TAB") {
+                if let Some(task) = self.prop_tab(key == "TAB") {
+                    return task;
+                }
+            }
+        }
+        // After a click in the Surface Explorer's list, ↑/↓ move through
+        // its rows and Ctrl+↑/↓ move a composite's source (#4772).
+        if let Message::ArrowKeyPressed {
+            direction: direction @ (crate::app::ArrowKey::Up | crate::app::ArrowKey::Down),
+            shortcut,
+            ..
+        } = &msg
+        {
+            let ctrl = shortcut.to_ascii_uppercase().contains("CTRL+");
+            if let Some(task) = self.surface_explorer_arrow(*direction, ctrl) {
+                return task;
+            }
+        }
+        // After a click in the Layer manager's table, ↑/↓ move through its
+        // rows (#2610).
+        if let Message::ArrowKeyPressed {
+            direction: direction @ (crate::app::ArrowKey::Up | crate::app::ArrowKey::Down),
+            extend_selection,
+            ..
+        } = &msg
+        {
+            let down = matches!(direction, crate::app::ArrowKey::Down);
+            if let Some(task) = self.layer_manager_arrow(down, *extend_selection) {
+                return task;
+            }
+            // After a click in the Files palette's or the External
+            // References list.
+            if let Some(task) = self.files_palette_arrow(*direction) {
+                return task;
+            }
+            if let Some(task) = self.xref_manager_arrow(*direction) {
+                return task;
+            }
+            if let Some(task) = self.panel_lists_arrow(*direction) {
+                return task;
+            }
+        }
+        // After a click in the Quick Profile pallet across an alignment, the
+        // arrows step along it.
+        if let Message::ArrowKeyPressed { direction, .. } = &msg {
+            if let Some(task) = self.quick_profile_arrow(*direction) {
+                return task;
+            }
+        }
+        // With Dynamic Input on, Down opens the running command's options at
+        // the cursor, the first one highlighted; arrows and Enter then drive
+        // that menu.
+        if let Message::ArrowKeyPressed {
+            direction: crate::app::ArrowKey::Down,
+            ..
+        }
+        | Message::CommandLine(CommandLineMsg::ArrowProbe {
+            direction: crate::app::ArrowKey::Down,
+            ..
+        }) = &msg
+        {
+            if !self.context_menu_open() {
+                if let Some(task) = self.open_dynamic_options() {
+                    return task;
+                }
+            }
+        }
+        // Enter (or Space) closes the overlapping-objects list keeping its
+        // pick instead of reaching the command line.
+        if self.selection_ui.cycle_candidates.is_some() && matches!(msg, Message::CommandLine(CommandLineMsg::Finalize)) {
+            return self.update_selection_cycle(crate::ui::popup::cycle_popup::SelectionCycleMsg::Accept);
+        }
+        // The open right-click context menu owns the keyboard the same way:
+        // arrows / Enter / mnemonic letters drive it, any other key closes it
+        // and falls through to the command line (the behaviour of commercial solutions).
+        if self.context_menu_open() {
+            if let Some(task) = self.intercept_context_menu_key(&msg) {
+                return task;
+            }
+        }
+        // The open quad cursor menu owns the keyboard the same way: Escape
+        // closes it, Enter picks the primary item, Tab cycles its panels and
+        // the digits 1–9 pick them; any other key closes it and falls
+        // through to the command line.
+        if self.quad_open() {
+            if let Some(task) = self.intercept_quad_key(&msg) {
+                return task;
+            }
+        }
+        // After a press in a panel, Tab steps through its fields.
+        if let Some(task) = self.panel_tab(&msg) {
+            return task;
+        }
+        // An open property list owns Escape, Enter and the arrows: without
+        // this they reach the command line or the viewport and dismiss the
+        // selection the list was opened for. A list whose panel is hidden or
+        // tucked away — collapsed on an auto-hiding edge, behind another
+        // group's tab, collapsed while floating — is not on screen, so it
+        // must not keep the guard on.
+        let panel = &self.tabs[self.active_tab].properties;
+        let shown = |quick: bool| {
+            if quick {
+                self.quick_properties_shown(self.active_tab)
+            } else {
+                let id = crate::ui::dock::PanelId::Properties;
+                self.dock_panel_visible(id) && self.dock_panel_on_screen(id)
+            }
+        };
+        let picker_shown = panel
+            .open_block_picker
+            .is_some_and(|(_, quick)| shown(quick))
+            || panel.open_choice.is_some_and(|(_, quick)| shown(quick));
+        if picker_shown || self.block_dialogs.block_picker_dismissed {
+            if let Some(task) = self.intercept_property_list_key(&msg) {
+                return task;
+            }
+        }
+        // A coalesced pointer move may still be owed an answer, and
+        // `last_move_pos` carries the cursor for whoever asks next: a bare
+        // `ViewportLeftPress` (the overlay click-catchers, and the presses the
+        // control API scripts) resolves its point from there, and only an
+        // answered move writes it. Answer the withheld position first, so the
+        // order stays the order the pointer reported — the hazard
+        // `on_snap_dwell_tick` documents is a replay that lands *after*.
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let undo_guard = undo_record_guard::begin_message(self, &msg);
+        let owed = self.flush_owed_pointer_move(&msg);
+        let only_a_look_at_the_map = super::live_map::is_a_look(&msg);
+        let task = Task::batch([owed, self.update_inner(msg)]);
+        let task = Task::batch([task, self.run_waiting_graph()]);
+        let perf_dispatch_ms = crate::perf::elapsed_ms(perf_started);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.publish_command_state();
+        self.refresh_gpu_status();
+        if self.palettes.graphic_attributes.tracks_selection() {
+            let selected = self.tabs[self.active_tab].scene.selected_handles_in_order();
+            self.palettes.graphic_attributes.retain_selection(&selected);
+        }
+        self.show_next_startup_modal();
+        // A Restore-all batch finished settling on this message: now that
+        // the last restored open has inserted its tab, focus the tab the
+        // remembered session had active (web session memory).
+        #[cfg(target_arch = "wasm32")]
+        if self.web.web_session_focus_pending {
+            self.web.web_session_focus_pending = false;
+            return self.select_remembered_session_tab();
+        }
         self.sync_open_command_history();
         // Close the document-level first-touch transaction started by
         // push_undo_snapshot at this message boundary.
         self.finish_all_pending_history();
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        undo_record_guard::end(self, undo_guard);
+        if self.tabs[self.active_tab].active_cmd.is_none() {
+            self.tool_ui.tool_palettes.placing = None;
+        }
         // After every message, mirror the active command step's prompt so
         // its history line stays pinned (non-fading) until the step changes.
-        let prompt = self.tabs[self.active_tab]
+        // A pending client pick (`user_select` / `getpoint`) pins its labeled
+        // request line the same way while no command owns the prompt.
+        // A plugin command waiting for its frame names itself (#3650).
+        let prompt = self
+            .plugin_frame_prompt()
+            .or_else(|| {
+                self.tabs[self.active_tab].active_cmd.as_ref().map(|c| {
+                    match (&self.point_ui.point_name, c.point_field()) {
+                        // The point name the point creation settings ask is
+                        // the step's line, not the command's own field.
+                        (crate::app::civil::PointName::Asking, Some(_)) => {
+                            crate::t!("Enter a point name:").into_owned()
+                        }
+                        _ => c.prompt(),
+                    }
+                })
+            })
+            // A step with nothing to ask yet keeps no line.
+            .filter(|prompt| !prompt.is_empty())
+            .or_else(|| self.palettes.graphic_attributes.fill_close_prompt())
+            .or_else(|| self.pending_pick_label());
+        // In Remove mode a selection step asks "Remove objects:" in place of
+        // its own wording, whatever the command, until Add turns it back.
+        let gathering = self.tabs[self.active_tab]
             .active_cmd
             .as_ref()
-            .map(|c| c.prompt());
+            .is_some_and(|c| {
+                c.selection_gathering()
+                    .is_some_and(|cap| cap.is_selection_gathering())
+            });
+        let prompt = match prompt {
+            Some(p) if gathering && self.selection_ui.select_remove_mode => {
+                Some(match p.split_once("  ") {
+                    Some((cmd, _)) => crate::t!("%{cmd}  Remove objects:", cmd = cmd).into_owned(),
+                    None => crate::t!("Remove objects:").into_owned(),
+                })
+            }
+            other => other,
+        };
+        // A clicked box waiting for its opposite corner asks for it, with the
+        // paths that may take its place as its options.
+        let box_step = self.box_corner_step();
+        let prompt = match &box_step {
+            Some((text, _)) => Some(text.clone()),
+            None => prompt,
+        };
+        // After each "N found" line the selection step asks again, under it.
+        if std::mem::take(&mut self.selection_ui.selection_reprompt) && gathering {
+            self.command_line.set_step_prompt(None);
+        }
+        if self.tabs[self.active_tab].active_cmd.is_some() {
+            self.command_line.claim_used = self.command_line.claimed;
+        } else if std::mem::take(&mut self.command_line.claim_used) {
+            self.command_line.claimed = false;
+        }
         self.command_line.set_step_prompt(prompt);
         // Mirror the step's clickable options so they render as buttons (#304).
-        let opts = self.tabs[self.active_tab]
-            .active_cmd
-            .as_ref()
-            .map(|c| c.options())
+        let opts = box_step
+            .map(|(_, options)| options)
+            .or_else(|| {
+                self.tabs[self.active_tab]
+                    .active_cmd
+                    .as_ref()
+                    .map(|c| c.options())
+            })
+            .or_else(|| {
+                self.palettes
+                    .graphic_attributes
+                    .pending_fill_close
+                    .as_ref()
+                    .map(|_| {
+                        vec![
+                            crate::command::CmdOption::new("Yes", "Y"),
+                            crate::command::CmdOption::new("No", "N"),
+                        ]
+                    })
+            })
             .unwrap_or_default();
         self.command_line.set_step_options(opts);
+        // The status bar's QUAD field mirrors the live quad display flags —
+        // the bar has no other path to the app's settings, and one message
+        // arriving is one chance too many to render a stale pill.
+        self.status_bar.quad = crate::ui::popup::quad_status::QuadStatusFlags {
+            on: self.prefs.quad,
+            on_hover: self.prefs.quad_on_hover,
+            on_select: self.prefs.quad_on_select,
+            on_right_click: self.prefs.quad_on_right_click,
+            suppress_hover_when_selection: self.prefs.quad_suppress_hover_when_selection,
+        };
         // Persist UI preferences whenever a toggle changes them (issue #68).
         self.persist_settings_if_changed();
         // The block panel watches the drawing's block list and rebuilds its
         // thumbnails whenever the names change (BLOCK define, file open, …).
         self.refresh_block_palette_if_stale();
+        if self.panels_shown.show_block_palette {
+            self.ensure_block_previews();
+        }
+        if self.block_gallery_open() {
+            self.ensure_gallery_previews();
+        }
+        // What this message changed is only known while it is handled.
+        self.block_dialogs.block_palette.change_hint = Default::default();
+        // The Reference Manager watches the active drawing and re-scans when
+        // the palette is open on another tab's entries.
+        self.refresh_xref_manager_if_stale();
+        // The palette can retain its selected row across opening or a refresh.
+        // Inspect that row on this boundary, just as an explicit first click does.
+        let task = if self.panels_shown.show_external_references
+            && self.xref_ui.xref_manager.ifc_details.is_none()
+        {
+            Task::batch([task, self.select_ifc_reference_details()])
+        } else {
+            task
+        };
+        // Count mode recolours its references after the drawing changes.
+        self.refresh_count_if_stale();
+        // The Geometry Cleanup palette scans its objects again; a large scan
+        // starts off the UI thread.
+        self.refresh_geometry_cleanup_if_stale();
+        // The Selection Sets palette builds its rows again when a set, a
+        // layer or an object changed.
+        self.refresh_named_selections_palette();
+        // What the Visibility States palette fades follows every change.
+        if self.palettes.bricscad_visibility.show_hidden {
+            self.apply_named_selection_reveal();
+        }
+        self.refresh_keynotes_palette();
+        self.refresh_view_templates_window();
+        let task = Task::batch([task, self.geometry_cleanup_start_job()]);
+        #[cfg(not(target_arch = "wasm32"))]
+        let task = Task::batch([task, self.take_plugin_embed_picture_tasks()]);
+        // Let V4 plugins observe selection changes that happened while handling
+        // this message (picking, window select, QSELECT, SELECTALL, grip edits,
+        // and plugin request draining).
+        #[cfg(not(target_arch = "wasm32"))]
+        self.notify_plugins_selection_changed();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.notify_plugins_document_changed();
+        // A message may also have installed a whole document into a tab (file
+        // open, template new); announce it on the same boundary (API v9).
+        #[cfg(not(target_arch = "wasm32"))]
+        self.notify_plugins_document_opened();
+        self.follow_live_map(only_a_look_at_the_map);
+        // The `N found, M total` count belongs to the command that gathered
+        // it; the next command, even one boxed at the same address, starts
+        // from nothing.
+        if self.tabs[self.active_tab].active_cmd.is_none() {
+            self.selection_ui.selection_report = None;
+        }
         // OTRACK acquires tracking points only while a command or grip drag is
         // running; drop them once neither is active so the temporary tracking
-        // points / vectors disappear when the command ends (issue #64).
+        // points / vectors disappear when the command ends (issue #64). A grip
+        // drag's polar/ortho guide sets the vector with no tracking point, so
+        // it is dropped too (#1456), and so is an acquired Parallel
+        // reference, whose ∥ marker otherwise stays on the drawing (#4741).
         let i = self.active_tab;
         if self.tabs[i].active_cmd.is_none()
             && self.tabs[i].active_grip.is_none()
-            && !self.snapper.tracking_points.is_empty()
+            && (!self.snapper.tracking_points.is_empty()
+                || self.otrack.otrack_active.is_some()
+                || self.snapper.parallel_ref.is_some())
         {
             self.snapper.clear_tracking();
-            self.otrack_active = None;
-            self.otrack_kind = None;
+            self.otrack.otrack_active = None;
+            self.otrack.otrack_cross = None;
+            self.otrack.otrack_kind = None;
+        }
+        // The hovered-centre cue belongs to the point prompt that found it:
+        // kept past it, it came back at the next command's first prompt, in
+        // whichever drawing, until the cursor passed near it (#5641).
+        if self.tabs[i].active_cmd.is_none() && self.tabs[i].active_grip.is_none() {
+            self.snapper.centre_cue = None;
+        }
+        if let Some((started, tab_id, before)) = perf_edit_before {
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
+                if tab.scene.epochs.geometry_epoch != before {
+                    tab.scene.record_nav_perf_caused(
+                        crate::scene::NavPerfOp::Edit,
+                        perf_label,
+                        started,
+                    );
+                }
+            }
         }
         if let Some(started) = perf_started {
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            crate::perf::note_update_time(elapsed_us);
+            let elapsed_ms = elapsed_us as f64 / 1000.0;
             if elapsed_ms >= 5.0 {
-                crate::perf_record!(
-                    "[perf] update {:>7.1}ms message={perf_label}",
-                    elapsed_ms,
-                );
+                if let Some(variant) = perf_other_variant.as_deref() {
+                    crate::perf_record!(
+                        "[perf] update {:>7.1}ms message={perf_label} variant={variant} dispatch={:.2}ms settle={:.2}ms",
+                        elapsed_ms,
+                        perf_dispatch_ms,
+                        (elapsed_ms - perf_dispatch_ms).max(0.0),
+                    );
+                } else {
+                    crate::perf_record!(
+                        "[perf] update {:>7.1}ms message={perf_label} dispatch={:.2}ms settle={:.2}ms",
+                        elapsed_ms,
+                        perf_dispatch_ms,
+                        (elapsed_ms - perf_dispatch_ms).max(0.0),
+                    );
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
-        crate::sys::set_unsaved_changes_warning(self.tabs.iter().any(|tab| tab.dirty));
+        crate::io::host_bridge::report_unsaved_changes(
+            self.tabs
+                .iter()
+                .any(|tab| tab.dirty && tab.block_test.is_none()),
+        );
         if self.tabs[i].active_cmd.is_none() {
-            self.block_palette.placing = None;
+            self.block_dialogs.block_palette.placing = None;
         }
+        self.control_settle();
+        self.sync_spacemouse();
         task
     }
 
@@ -279,7064 +2004,302 @@ impl OpenCADStudio {
     /// points are reset on every input so they don't pile up across a
     /// multi-point command and overwhelm the next pick (issue #85).
     pub(in crate::app) fn reset_tracking_after_point(&mut self) {
-        self.snapper.clear_tracking();
-        self.otrack_active = None;
-        self.otrack_kind = None;
+        // A typed `<angle` and a Shift axis lock hold for the next point only.
+        self.keys.angle_override = None;
+        self.keys.axis_lock_dir = None;
+        // TT points are explicit and survive point commits; only the
+        // dwell-acquired corners are dropped here. Command end clears all.
+        self.snapper.clear_acquired_tracking_points();
+        self.snapper.end_cycle();
+        self.otrack.otrack_active = None;
+        self.otrack.otrack_cross = None;
+        self.otrack.otrack_kind = None;
+    }
+}
+
+mod blocks;
+mod command_line;
+mod cui;
+#[cfg(test)]
+pub(in crate::app) use cui::customization_file_lock;
+mod cui_commands;
+mod cui_tools;
+mod cui_editor;
+mod cui_keys;
+mod cui_mouse;
+mod cui_ribbon;
+mod cui_workspaces;
+mod dispatch;
+mod documents;
+mod layers;
+mod mtext;
+mod multiplot;
+mod options;
+mod panels;
+mod plot;
+mod plugins;
+mod pointer;
+mod prop;
+mod shell;
+pub(in crate::app) use shell::check_for_update;
+mod small_dialogs;
+mod styles;
+mod tool_list_keys;
+mod toolbars;
+pub(in crate::app) use toolbars::float_at;
+pub(crate) mod workspace_ribbon;
+mod workspace_switch;
+
+impl OpenCADStudio {
+    /// Tell plugins the active tab's command when it changed since they
+    /// were last told: after every message, and after a control request,
+    /// which a headless instance serves outside `update` (#4659). A
+    /// command's name is `&'static str`, so this runs on every message — a
+    /// mouse move included — without allocating.
+    ///
+    /// A command parked under a point modifier or a transparent command
+    /// (FROM, M2P, tracking, 'ZOOM) is still the one running, so DIM with a
+    /// FROM in it ends once (#4659). A command that started and ended
+    /// between two looks — a control request that runs a whole `LINE 0,0
+    /// 10,10` — is told as starting and then ending.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn publish_command_state(&mut self) {
+        let now = self.tabs.get(self.active_tab).map(|tab| {
+            (
+                tab.id,
+                tab.suspended_cmd
+                    .as_ref()
+                    .or(tab.active_cmd.as_ref())
+                    .map(|command| command.name()),
+            )
+        });
+        let ran = self.plugins.dispatched_command.take();
+        let publish = crate::plugin::v4_support::publish_command_state_changed;
+        if let (Some((tab_id, verb)), Some((now_tab, None))) = (ran, now) {
+            let idle_before = match self.plugins.published_command {
+                Some((tab, command)) => tab != tab_id || command.is_none(),
+                None => true,
+            };
+            if tab_id == now_tab && idle_before {
+                publish(tab_id, Some(verb));
+                publish(tab_id, None);
+                self.plugins.published_command = now;
+                return;
+            }
+        }
+        if now == self.plugins.published_command {
+            return;
+        }
+        self.plugins.published_command = now;
+        if let Some((tab_id, command)) = now {
+            publish(tab_id, command.map(str::to_owned));
+        }
     }
 
-    fn update_inner(&mut self, msg: Message) -> Task<Message> {
-        match msg {
-            // Web: fetch every script queued by startup language selection or
-            // drawing text discovery. Each script has one shared store entry.
-            Message::PollWebFonts => {
-                let pending = crate::scene::text::web_font::take_pending();
-                if pending.is_empty() {
-                    return Task::none();
-                }
-                Task::batch(pending.into_iter().map(|script| {
-                    Task::perform(crate::scene::text::web_font::fetch(script), move |res| {
-                        Message::WebFontLoaded(script, res)
-                    })
-                }))
+    /// The colour the Select Color panel shows as "Current", and whether the
+    /// selection it edits has mixed colours. A mixed selection starts from the
+    /// colour of its most recently drawn object (the highest handle).
+    /// Also returns the colour-book identity (`BOOK$NAME`) of that colour.
+    fn color_picker_current(
+        &self,
+        target: &crate::app::ColorPickTarget,
+        color: document::types::Color,
+    ) -> (document::types::Color, bool, Option<String>) {
+        let i = self.active_tab;
+        let document = &self.tabs[i].scene.session.document;
+        let name_of = |handle| {
+            document
+                .get_entity(handle)
+                .and_then(|entity| entity.common().color_name.clone())
+        };
+        match target {
+            crate::app::ColorPickTarget::Properties => {}
+            crate::app::ColorPickTarget::Ribbon => {
+                return (color, false, self.ribbon.active_color_name());
             }
-
-            // Web: a per-script font arrived. The same bytes feed drawing text,
-            // the UI renderer, and the navigation-cube label atlas.
-            Message::WebFontLoaded(script, res) => {
-                match res {
-                    Ok(bytes) => {
-                        crate::scene::text::web_font::insert(script, Some(bytes));
-                        crate::scene::text::ttf_glyph::clear_fallback_cache();
-                        for tab in self.tabs.iter_mut() {
-                            tab.scene.invalidate_text_geometry_dependencies();
-                        }
-                        return Task::done(Message::ApplyWebFont(script));
-                    }
-                    Err(e) => {
-                        crate::scene::text::web_font::insert(script, None);
-                        self.command_line
-                            .push_error(crate::tf!("Font load failed ({script:?}): {e}").as_ref());
-                    }
-                }
-                Task::none()
-            }
-
-            Message::ApplyWebFont(script) => {
-                let Some(bytes) = crate::scene::text::web_font::loaded(script) else {
-                    return Task::none();
-                };
-                iced::font::load((*bytes).clone()).map(move |result| {
-                    Message::WebUiFontLoaded(
-                        script,
-                        result.map_err(|error| format!("{error:?}")),
-                    )
-                })
-            }
-
-            Message::WebUiFontLoaded(script, result) => {
-                if let Err(error) = result {
-                    self.command_line.push_error(
-                        crate::tf!("Font load failed ({script:?}): {error}").as_ref(),
-                    );
-                    return Task::none();
-                }
-                if script == crate::scene::text::web_font::primary_script() {
-                    let family = iced::font::Family::name(script.family());
-                    return iced::font::set_defaults(iced::Font::with_family(family), 16.0);
-                }
-                Task::none()
-            }
-
-            Message::Tick(t) => self.on_tick(t),
-
-            Message::OpenFile => self.on_open_file(),
-
-            Message::OpenPathPicked(None) => Task::none(),
-
-            Message::OpenUrl(url) => crate::sys::open_url(&url, self.main_window),
-
-            Message::StartSectionSelect(section) => {
-                self.start_section = section;
-                self.save_config();
-                Task::none()
-            }
-
-            Message::TogglePropertiesBar => {
-                self.props_expanded = !self.props_expanded;
-                Task::none()
-            }
-
-            Message::PropertiesClose => {
-                self.show_properties = false;
-                self.properties_hovered = false;
-                self.properties_dragging = false;
-                self.properties_resizing = false;
-                self.properties_drag_last = None;
-                self.properties_dock_preview = None;
-                self.ribbon.set_properties(false);
-                Task::none()
-            }
-
-            Message::PropertiesAutoCollapseToggle => {
-                self.properties_auto_collapse ^= true;
-                // Keep the panel open while the pointer is still over the
-                // button; leaving the panel performs the first collapse.
-                self.properties_hovered = self.properties_auto_collapse;
-                self.save_config();
-                Task::none()
-            }
-
-            Message::PropertiesHover(hovered) => {
-                if self.properties_auto_collapse
-                    && !self.properties_dragging
-                    && !self.properties_resizing
-                {
-                    self.properties_hovered = hovered;
-                }
-                Task::none()
-            }
-
-            Message::PropertiesDockGrab => {
-                self.properties_dragging = true;
-                self.properties_resizing = false;
-                self.properties_drag_last = None;
-                self.properties_dock_preview = Some(self.properties_side);
-                self.properties_hovered = true;
-                Task::none()
-            }
-
-            Message::PropertiesResizeGrab => {
-                self.properties_resizing = true;
-                self.properties_dragging = false;
-                self.properties_drag_last = None;
-                self.properties_dock_preview = None;
-                self.properties_hovered = true;
-                Task::none()
-            }
-
-            Message::PropertiesWidthReset => {
-                self.properties_width = 250.0;
-                self.save_config();
-                Task::none()
-            }
-
-            Message::PropertiesDragMove(point) => {
-                if self.properties_dragging {
-                    self.properties_dock_preview = Some(if point.x < self.win_size.0 * 0.5 {
-                        crate::app::config::DockSide::Left
-                    } else {
-                        crate::app::config::DockSide::Right
-                    });
-                } else if self.properties_resizing {
-                    if let Some(last) = self.properties_drag_last {
-                        let dx = point.x - last.x;
-                        let delta = match self.properties_side {
-                            crate::app::config::DockSide::Left => dx,
-                            crate::app::config::DockSide::Right => -dx,
-                        };
-                        let max_width = (self.win_size.0 * 0.45).clamp(220.0, 600.0);
-                        self.properties_width =
-                            (self.properties_width + delta).clamp(220.0, max_width);
-                    }
-                }
-                if self.properties_dragging || self.properties_resizing {
-                    self.properties_drag_last = Some(point);
-                }
-                Task::none()
-            }
-
-            Message::PropertiesDragRelease => {
-                let changed = if self.properties_dragging {
-                    if let Some(side) = self.properties_dock_preview {
-                        let changed = side != self.properties_side;
-                        self.properties_side = side;
-                        changed
-                    } else {
-                        false
-                    }
-                } else {
-                    self.properties_resizing
-                };
-                self.properties_dragging = false;
-                self.properties_resizing = false;
-                self.properties_drag_last = None;
-                self.properties_dock_preview = None;
-                if self.properties_auto_collapse {
-                    self.properties_hovered = false;
-                }
-                if changed {
-                    self.save_config();
-                }
-                Task::none()
-            }
-
-            Message::ScrollLayoutTabs(dx) => iced::widget::operation::scroll_by(
-                iced::advanced::widget::Id::new(crate::ui::statusbar::LAYOUT_TABS_SCROLL_ID),
-                iced::widget::scrollable::AbsoluteOffset { x: dx, y: 0.0 },
-            ),
-
-            Message::OpenRecent(path) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    // Recents are read from disk every save → the path may be
-                    // stale. Skip silently if the file no longer exists; the
-                    // entry stays in the list so the user can clean it up.
-                    return match std::fs::metadata(&path) {
-                        Ok(m) => self.update(Message::OpenPathPicked(Some((path, m.len())))),
-                        Err(_) => {
-                            self.command_line.push_error(crate::tf!(
-                                "Recent file no longer exists: {}",
-                                path.display()
-                            ).as_ref());
-                            Task::none()
-                        }
-                    };
-                }
-
-                #[cfg(target_arch = "wasm32")]
-                {
-                    if let Some(idx) = self.tab_showing(&path) {
-                        return self.update(Message::TabSwitch(idx));
-                    }
-                    let name = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                    let state = std::sync::Arc::new(crate::io::OpenProgressState::new(
-                        crate::app::OPEN_PHASE_READING,
-                    ));
-                    let open_id = self.next_open_id();
-                    self.opening = Some(crate::app::OpenProgress {
-                        id: open_id,
-                        name,
-                        source_path: Some(path.clone()),
-                        size_bytes: 0,
-                        state: state.clone(),
-                        started: Instant::now(),
-                        recovery_error: None,
-                        recovery_read_stats: None,
-                        recovery_bytes: None,
-                    });
-                    Task::perform(
-                        crate::io::open_recent_web(path, state),
-                        move |outcome| Message::WebFileOpened(open_id, outcome),
-                    )
-                }
-            }
-
-            Message::OpenExternal(path) => {
-                // A second launch forwarded this drawing. Route it through
-                // `OpenRecent` so the redirect and a cold start share one path:
-                // it stats the file and reports a missing one visibly, instead
-                // of a boot that appears to do nothing.
-                //
-                // Raising is best-effort and cannot be made reliable from here.
-                // `gain_focus` reaches winit's `focus_window`, which on Wayland
-                // has an empty body — it is `request_user_attention` that walks
-                // the xdg-activation path, and it mints its token without a seat
-                // serial, which a compositor may refuse to honour. So expect an
-                // attention mark rather than a raise on Wayland; X11 does raise.
-                // A real raise needs the activation token from the launching
-                // process, and neither iced 0.14 nor winit 0.30 can apply one to
-                // an existing window.
-                let raise = match self.main_window {
-                    Some(id) => Task::batch([
-                        iced::window::gain_focus(id),
-                        iced::window::request_user_attention(
-                            id,
-                            Some(iced::window::UserAttention::Critical),
-                        ),
-                    ]),
-                    None => Task::none(),
-                };
-                if self.opening.is_some()
-                    || self.active_modal == Some(super::ModalKind::Recovery)
-                {
-                    self.pending_opens.push_back(path);
-                    raise
-                } else if let Some(idx) = self.tab_showing(&path) {
-                    Task::batch([raise, self.update(Message::TabSwitch(idx))])
-                } else {
-                    Task::batch([raise, self.update(Message::OpenRecent(path))])
-                }
-            }
-
-            Message::WebFieldPaste => {
-                // The MText / inline-TEXT editors have their own web paste
-                // paths — don't double-feed them.
-                if self.mtext_editor.is_some() || self.text_inline.is_some() {
-                    return self.on_paste_shortcut();
-                }
-                #[cfg(target_arch = "wasm32")]
-                return Task::perform(
-                    crate::sys::read_clipboard_text(),
-                    Message::WebFieldPasteText,
-                );
-                #[cfg(not(target_arch = "wasm32"))]
-                Task::none()
-            }
-
-            Message::WebFieldPasteText(text) => {
-                #[cfg(target_arch = "wasm32")]
-                if let Some(t) = &text {
-                    crate::sys::synthesize_typing(t);
-                }
-                let _ = text;
-                Task::none()
-            }
-
-            Message::WebFieldCopy => {
-                // Walk the widget tree for the focused text input's visible
-                // text. iced calls `text_input` then `focusable` back-to-back
-                // on the same widget, so remembering the last text seen pairs
-                // it with the focus check. (An empty field reports its
-                // placeholder — that's iced's "visible text" contract.)
-                use iced::advanced::widget::operation::{
-                    Focusable, Outcome, TextInput,
-                };
-                use iced::advanced::widget::{Id, Operation};
-                #[derive(Default)]
-                struct FocusedText {
-                    last_text: Option<String>,
-                    found: Option<String>,
-                }
-                impl Operation<Option<String>> for FocusedText {
-                    fn text_input(
-                        &mut self,
-                        _id: Option<&Id>,
-                        _bounds: iced::Rectangle,
-                        state: &mut dyn TextInput,
-                    ) {
-                        self.last_text = Some(state.text().to_owned());
-                    }
-                    fn focusable(
-                        &mut self,
-                        _id: Option<&Id>,
-                        _bounds: iced::Rectangle,
-                        state: &mut dyn Focusable,
-                    ) {
-                        let text = self.last_text.take();
-                        if state.is_focused() && self.found.is_none() {
-                            self.found = text;
-                        }
-                    }
-                    fn traverse(
-                        &mut self,
-                        operate: &mut dyn FnMut(&mut dyn Operation<Option<String>>),
-                    ) {
-                        operate(self);
-                    }
-                    fn finish(&self) -> Outcome<Option<String>> {
-                        Outcome::Some(self.found.clone())
-                    }
-                }
-                iced::advanced::widget::operate(FocusedText::default())
-                    .map(Message::WebFieldCopyText)
-            }
-
-            Message::WebFieldCopyText(text) => {
-                #[cfg(target_arch = "wasm32")]
-                if let Some(t) = &text {
-                    if !t.is_empty() {
-                        crate::sys::write_clipboard_text(t);
-                    }
-                }
-                let _ = text;
-                Task::none()
-            }
-
-            Message::SnapOverridePick(t) => {
-                self.snap_override_popup = None;
-                self.snapper.set_override(t);
-                let label = crate::snap::ALL_SNAP_MODES
-                    .iter()
-                    .find(|(m, _, _)| *m == t)
-                    .map(|(_, _, l)| *l)
-                    .unwrap_or("Snap");
-                self.command_line
-                    .push_info(crate::tf!("Snap override: {label} (next pick only).").as_ref());
-                Task::none()
-            }
-
-            Message::SnapOverrideClose => {
-                self.snap_override_popup = None;
-                Task::none()
-            }
-
-            Message::FileDropped(path) => {
-                // Desktop drag & drop (#344): accept the formats the Open
-                // dialog accepts — a drop has no picker filter, so anything
-                // else reports instead of failing silently in the parser.
-                let ext = path
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if !matches!(ext.as_str(), "dwg" | "dxf" | "bak" | "sv$") {
-                    self.command_line.push_error(crate::tf!(
-                        "Unsupported file type: {}",
-                        path.display()
-                    ).as_ref());
-                    return Task::none();
-                }
-                // A load or recovery report owns the open slot; queue another
-                // drop until that state is acknowledged.
-                if self.opening.is_some()
-                    || self.active_modal == Some(super::ModalKind::Recovery)
-                {
-                    self.pending_opens.push_back(path);
-                    Task::none()
-                } else if let Some(idx) = self.tab_showing(&path) {
-                    self.update(Message::TabSwitch(idx))
-                } else {
-                    self.update(Message::OpenRecent(path))
-                }
-            }
-
-            Message::RecentRemove(path) => {
-                self.remove_recent(&path);
-                Task::none()
-            }
-
-            Message::SetRecentLimit(limit) => {
-                self.set_recent_limit(limit);
-                // Resync the input box to the clamped, applied value.
-                self.recent_limit_input = self.recent_limit.to_string();
-                Task::none()
-            }
-
-            Message::RecentLimitInput(s) => {
-                // Keep only digits while typing; applied on Enter (SetRecentLimit).
-                self.recent_limit_input = s.chars().filter(|c| c.is_ascii_digit()).collect();
-                Task::none()
-            }
-
-            Message::OpenPathPicked(Some((path, size_bytes))) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "unknown".into());
-                let progress = std::sync::Arc::new(crate::io::OpenProgressState::new(
-                    super::OPEN_PHASE_READING,
-                ));
-                let open_id = self.next_open_id();
-                self.opening = Some(super::OpenProgress {
-                    id: open_id,
-                    name: name.clone(),
-                    source_path: Some(path.clone()),
-                    size_bytes,
-                    state: progress.clone(),
-                    started: Instant::now(),
-                    recovery_error: None,
-                    recovery_read_stats: None,
-                    #[cfg(target_arch = "wasm32")]
-                    recovery_bytes: None,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    fingerprint:
-                        crate::io::edit_lock::FileFingerprint::capture(&path).ok(),
-                });
-                let size_label = format_size(size_bytes);
-                self.command_line
-                    .push_info(crate::tf!("Opening \"{name}\" ({size_label})…").as_ref());
-                let model_bg = self.default_bg_color.unwrap_or([
-                    33.0 / 255.0,
-                    40.0 / 255.0,
-                    48.0 / 255.0,
-                    1.0,
-                ]);
-                Task::perform(
-                    crate::io::open_path_with_phase(path, progress, model_bg),
-                    move |result| Message::FileOpened(open_id, result),
-                )
-            }
-
-            Message::OpenCancel => {
-                if let Some(p) = self.opening.take() {
-                    self.command_line
-                        .push_info(crate::tf!("Open cancelled: \"{}\"", p.name).as_ref());
-                }
-                self.drain_pending_open()
-            }
-
-            #[cfg(target_arch = "wasm32")]
-            Message::WebFileOpened(open_id, mut outcome) => {
-                if self.opening.as_ref().map(|opening| opening.id) != Some(open_id) {
-                    return Task::none();
-                }
-                if let Some(opening) = self.opening.as_mut() {
-                    opening.name = outcome.name.clone();
-                    opening.source_path = Some(std::path::PathBuf::from(&outcome.name));
-                    if outcome.size_bytes > 0 || opening.size_bytes == 0 {
-                        opening.size_bytes = outcome.size_bytes;
-                    }
-                    opening.recovery_bytes = outcome.recovery_bytes.take();
-                }
-                if let Some(bytes) = outcome.cache_bytes.take() {
-                    let name = outcome.name.clone();
-                    return Task::perform(
-                        async move {
-                            let result =
-                                crate::io::web_recent::store_open(&name, bytes, open_id).await;
-                            (outcome, result)
-                        },
-                        move |(outcome, result)| {
-                            Message::WebFileCached(open_id, outcome, result)
-                        },
-                    );
-                }
-                let recent_task = if outcome.record_recent && outcome.result.is_ok() {
-                    self.push_recent(std::path::PathBuf::from(&outcome.name))
-                } else {
-                    Task::none()
-                };
-                let opened_task = self.update(Message::FileOpened(open_id, outcome.result));
-                Task::batch([recent_task, opened_task])
-            }
-
-            #[cfg(target_arch = "wasm32")]
-            Message::WebFileCached(open_id, outcome, cache_result) => {
-                if self.opening.as_ref().map(|opening| opening.id) != Some(open_id) {
-                    return Task::none();
-                }
-                let recent_task = match cache_result {
-                    Ok(()) => self.push_recent(std::path::PathBuf::from(&outcome.name)),
-                    Err(error) => {
-                        self.command_line.push_error(crate::tf!(
-                            "Opened drawing, but recent copy could not be stored: {error}"
-                        ).as_ref());
-                        Task::none()
-                    }
-                };
-                let opened_task = self.update(Message::FileOpened(open_id, outcome.result));
-                Task::batch([recent_task, opened_task])
-            }
-
-            Message::FileOpened(open_id, Ok((name, path, doc, caches))) => {
-                if self.opening.as_ref().map(|opening| opening.id) != Some(open_id) {
-                    return Task::none();
-                }
-                self.on_file_opened(name, path, doc, caches)
-            }
-
-            Message::FileOpened(open_id, Err(e)) => {
-                if self.opening.as_ref().map(|opening| opening.id) != Some(open_id) {
-                    return Task::none();
-                }
-                if e.recovery_available {
-                    if let Some(opening) = self.opening.as_mut() {
-                        opening.recovery_error = Some(e.message);
-                        opening.recovery_read_stats = e.read_stats;
-                        self.active_modal = Some(super::ModalKind::RecoveryPrompt);
-                        return Task::none();
-                    }
-                }
-                // If the user cancelled, the overlay was already cleared and
-                // we suppress the noise.
-                let opening = self.opening.take();
-                if let Some(opening) = opening.filter(|_| e.message != "Cancelled") {
-                    self.command_line.push_error(crate::tf!("Open failed: {e}").as_ref());
-                    let total_ms = opening.started.elapsed().as_millis() as u32;
-                    let failure_phase = crate::io::open_phase_name(
-                        opening
-                            .state
-                            .phase
-                            .load(std::sync::atomic::Ordering::Acquire),
-                    )
-                    .to_string();
-                    let mut report = crate::io::recovery::RecoveryReport::failed(
-                        opening.source_path,
-                        opening.name,
-                        opening.size_bytes,
-                        e.source_sha256,
-                        e.read_stats,
-                        failure_phase,
-                        e.message,
-                        total_ms,
-                    );
-                    report.persist();
-                    self.recovery_report = Some(report);
-                    self.active_modal = Some(super::ModalKind::Recovery);
-                    return Task::none();
-                }
-                // A drawing that fails to parse must not strand the ones queued
-                // behind it.
-                self.drain_pending_open()
-            }
-
-            #[cfg(target_arch = "wasm32")]
-            Message::WebRecentStored(result) => match result {
-                Ok(path) => self.push_recent(path),
-                Err(error) => {
-                    self.command_line.push_error(crate::tf!(
-                        "Saved download, but recent copy could not be stored: {error}"
-                    ).as_ref());
-                    Task::none()
-                }
-            },
-
-            Message::ImagePick => {
-                Task::perform(crate::io::pick_image_file(), Message::ImagePickResult)
-            }
-
-            Message::ImagePickResult(Ok((path, pw, ph))) => {
-                use crate::command::CadCommand;
-                use crate::modules::draw::draw::raster_image::ImageCommand;
-                let path_str = path.to_string_lossy().into_owned();
-                let short = std::path::Path::new(&path_str)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&path_str)
-                    .to_string();
-                self.command_line
-                    .push_output(crate::tf!("IMAGE  \"{short}\": {pw}×{ph} px").as_ref());
-                let cmd = ImageCommand::new(path_str, pw, ph);
-                let i = self.active_tab;
-                self.command_line.push_info(&cmd.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(cmd));
-                Task::none()
-            }
-
-            Message::ImagePickResult(Err(e)) => {
-                if e != "Cancelled" {
-                    self.command_line.push_error(crate::tf!("IMAGE: {e}").as_ref());
-                }
-                Task::none()
-            }
-
-            Message::XAttachPick => Task::perform(
-                async {
-                    let handle = crate::sys::file_dialog()
-                        .set_title("Select External Reference File")
-                        .add_filter("CAD Files", &["dwg", "dxf", "bak", "DWG", "DXF", "BAK"])
-                        .add_filter("DWG Files", &["dwg", "DWG"])
-                        .add_filter("DXF Files", &["dxf", "DXF"])
-                        .add_filter("Backup Files", &["bak", "BAK"])
-                        .pick_file()
-                        .await;
-                    match handle {
-                        Some(h) => Ok(crate::sys::handle_path(&h)),
-                        None => Err("Cancelled".to_string()),
-                    }
-                },
-                Message::XAttachPickResult,
-            ),
-
-            Message::XAttachPickResult(Ok(path)) => {
-                use crate::command::CadCommand;
-                use crate::modules::insert::xattach::XAttachCommand;
-                let path_str = path.to_string_lossy().into_owned();
-                let cmd = XAttachCommand::with_path(path_str);
-                let i = self.active_tab;
-                self.command_line.push_info(&cmd.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(cmd));
-                Task::none()
-            }
-
-            Message::XAttachPickResult(Err(e)) => {
-                if e != "Cancelled" {
-                    self.command_line.push_error(crate::tf!("XATTACH: {e}").as_ref());
-                }
-                Task::none()
-            }
-
-            Message::WblockSave(block_name) => {
-                let name = block_name.clone();
-                Task::perform(
-                    async move {
-                        let path = crate::sys::file_dialog()
-                            .set_title("Save Block As")
-                            .set_file_name("block.dwg")
-                            .add_filter("DWG Files", &["dwg"])
-                            .save_file()
-                            .await
-                            .map(|h| crate::sys::handle_path(&h));
-                        (name, path)
-                    },
-                    |(name, path)| Message::WblockSaveResult(name, path),
-                )
-            }
-
-            Message::WblockSaveResult(block_name, Some(path)) => {
-                self.on_wblock_save_result_some(block_name, path)
-            }
-
-            Message::WblockSaveResult(_, None) => Task::none(),
-
-            Message::WblockWriteFinished(block_name, path, result) => {
-                match result {
-                    Ok(()) => self.command_line.push_output(crate::tf!(
-                        "WBLOCK  Saved \"{block_name}\" → \"{}\"",
-                        path.display()
-                    ).as_ref()),
-                    Err(error) => self
-                        .command_line
-                        .push_error(crate::tf!("WBLOCK save failed: {error}").as_ref()),
-                }
-                Task::none()
-            }
-
-            Message::DataExtractionSave(csv) => {
-                let csv_clone = csv.clone();
-                Task::perform(
-                    async move {
-                        let path = crate::sys::file_dialog()
-                            .set_title("Save Data Extraction")
-                            .set_file_name("extraction.csv")
-                            .add_filter("CSV", &["csv"])
-                            .add_filter("All Files", &["*"])
-                            .save_file()
-                            .await
-                            .map(|h| crate::sys::handle_path(&h));
-                        (csv_clone, path)
-                    },
-                    |(csv, path)| Message::DataExtractionSaveResult(csv, path),
-                )
-            }
-
-            Message::DataExtractionSaveResult(csv, Some(path)) => {
-                match std::fs::write(&path, csv.as_bytes()) {
-                    Ok(()) => {
-                        let rows = csv.lines().count().saturating_sub(1);
-                        let fname = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                        self.command_line
-                            .push_output(crate::tf!("DATAEXTRACTION  {rows} rows → \"{fname}\"").as_ref());
-                    }
-                    Err(e) => self
-                        .command_line
-                        .push_error(crate::tf!("DATAEXTRACTION: write failed: {e}").as_ref()),
-                }
-                Task::none()
-            }
-
-            Message::DataExtractionSaveResult(_, None) => Task::none(),
-
-            Message::StlExport => {
-                let i = self.active_tab;
-                if self.tabs[i].scene.meshes.is_empty() {
-                    self.command_line
-                        .push_error(crate::t!("STLOUT: no 3D mesh data in this drawing.").as_ref());
-                    return Task::none();
-                }
-                Task::perform(
-                    async {
-                        crate::sys::file_dialog()
-                            .set_title("Export STL")
-                            .set_file_name("export.stl")
-                            .add_filter("STL Files", &["stl"])
-                            .add_filter("All Files", &["*"])
-                            .save_file()
-                            .await
-                            .map(|h| crate::sys::handle_path(&h))
-                    },
-                    Message::StlExportPath,
-                )
-            }
-
-            Message::StlExportPath(Some(path)) => self.on_stl_export_path_some(path),
-
-            Message::StlExportPath(None) => Task::none(),
-
-            Message::StlExportFinished(path, result) => {
-                match result {
-                    Ok(()) => self
-                        .command_line
-                        .push_output(crate::tf!("STLOUT: exported to \"{}\"", path.display()).as_ref()),
-                    Err(error) => self.command_line.push_error(crate::tf!("STLOUT: {error}").as_ref()),
-                }
-                Task::none()
-            }
-
-            // ── STEP AP203 export ─────────────────────────────────────────
-            Message::StepExport => {
-                let i = self.active_tab;
-                if self.tabs[i].scene.meshes.is_empty() {
-                    self.command_line
-                        .push_error(crate::t!("STEPOUT: no 3D mesh data in this drawing.").as_ref());
-                    return Task::none();
-                }
-                Task::perform(
-                    async {
-                        crate::sys::file_dialog()
-                            .set_title("Export STEP AP203")
-                            .set_file_name("export.step")
-                            .add_filter("STEP Files", &["step", "stp"])
-                            .add_filter("All Files", &["*"])
-                            .save_file()
-                            .await
-                            .map(|h| crate::sys::handle_path(&h))
-                    },
-                    Message::StepExportPath,
-                )
-            }
-
-            Message::StepExportPath(Some(path)) => self.on_step_export_path_some(path),
-
-            Message::StepExportPath(None) => Task::none(),
-
-            Message::StepExportFinished(path, result) => {
-                match result {
-                    Ok(()) => self
-                        .command_line
-                        .push_output(crate::tf!("STEPOUT: exported to \"{}\"", path.display()).as_ref()),
-                    Err(error) => self.command_line.push_error(crate::tf!("STEPOUT: {error}").as_ref()),
-                }
-                Task::none()
-            }
-
-            // ── OBJ import ────────────────────────────────────────────────
-            Message::ObjImport => Task::perform(
-                async {
-                    crate::sys::file_dialog()
-                        .set_title("Import OBJ Mesh")
-                        .add_filter("Wavefront OBJ", &["obj", "OBJ"])
-                        .add_filter("All Files", &["*"])
-                        .pick_file()
-                        .await
-                        .map(|h| crate::sys::handle_path(&h))
-                },
-                Message::ObjImportPath,
-            ),
-
-            Message::ObjImportPath(Some(path)) => self.on_obj_import_path_some(path),
-
-            Message::ObjImportPath(None) => Task::none(),
-
-            Message::ObjImportFinished(tab_id, path, result) => {
-                match result {
-                    Err(error) => self.command_line.push_error(crate::tf!("IMPORTOBJ: {error}").as_ref()),
-                    Ok(mut mesh) => {
-                        let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
-                            self.command_line
-                                .push_info(crate::t!("IMPORTOBJ: target drawing was closed.").as_ref());
-                            return Task::none();
-                        };
-                        let file_stem = path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "obj_mesh".into());
-                        mesh.name = file_stem.clone();
-                        self.push_undo_snapshot(i, "IMPORTOBJ");
-                        let entity = crate::modules::insert::solid3d_cmds::empty_solid3d();
-                        let handle = self.tabs[i].scene.add_entity(entity);
-                        if !handle.is_null() {
-                            self.tabs[i]
-                                .scene
-                                .meshes
-                                .insert(handle, crate::scene::MeshLodSet::from_single(mesh));
-                            self.tabs[i].dirty = true;
-                            self.command_line.push_output(crate::tf!(
-                                "IMPORTOBJ: imported \"{file_stem}\" as mesh."
-                            ).as_ref());
-                        }
-                    }
-                }
-                Task::none()
-            }
-
-            Message::SaveFile => self.on_save_file(),
-
-            Message::SaveAs => {
-                if self.read_only {
-                    self.command_line
-                        .push_error(crate::t!("Read-only session (--read-only): saving is disabled.").as_ref());
-                    return Task::none();
-                }
-                let i = self.active_tab;
-                self.save_dialog_for_unsaved = false;
-                self.open_save_dialog_window(i)
-            }
-
-            Message::SaveDialogFormatChanged(fmt) => {
-                let (ext, _) = crate::io::parse_save_format(&fmt);
-                let stem = std::path::Path::new(&self.save_dialog_filename)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "drawing".to_string());
-                self.save_dialog_filename = format!("{stem}.{ext}");
-                self.save_dialog_format = fmt;
-                Task::none()
-            }
-
-            Message::SaveDialogFilenameChanged(name) => {
-                self.save_dialog_filename = name;
-                Task::none()
-            }
-
-            Message::SaveDialogConfirm => self.on_save_dialog_confirm(),
-
-            Message::SaveDialogCancel => self.close_save_dialog_window(),
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::SaveDialogPathPicked(picked) => self.on_save_dialog_path_picked(picked),
-
-            #[cfg(target_arch = "wasm32")]
-            Message::SaveDialogPathPicked(_) => Task::none(),
-
-            Message::ClearScene => {
-                let i = self.active_tab;
-                self.push_undo_snapshot(i, "CLEAR");
-                self.tabs[i].scene.clear();
-                crate::io::linetypes::populate_document(&mut self.tabs[i].scene.document);
-                self.tabs[i].properties = PropertiesPanel::empty();
-                let doc_layers = self.tabs[i].scene.document.layers.clone();
-                let vp_info = self.tabs[i].scene.viewport_list();
-                self.tabs[i]
+            crate::app::ColorPickTarget::Layer(layer)
+            | crate::app::ColorPickTarget::RibbonLayer(layer) => {
+                let name = document
                     .layers
-                    .sync_with_viewports(&doc_layers, vp_info);
-                self.command_line
-                    .push_output(crate::t!("Scene cleared. Standard linetypes loaded.").as_ref());
-                self.tabs[i].current_path = None;
-                self.tabs[i].dirty = true;
-                self.sync_ribbon_layers();
-                Task::none()
-            }
-
-            Message::SetRenderMode(mode) => {
-                self.render_mode_menu_open = false;
-                self.render_mode_preview = None;
-                self.on_set_render_mode(mode)
-            }
-
-            Message::ToggleRenderModeMenu(mode) => {
-                self.render_mode_menu_open = !self.render_mode_menu_open;
-                self.render_mode_preview = self.render_mode_menu_open.then_some(mode);
-                Task::none()
-            }
-
-            Message::DismissRenderModeMenu => {
-                self.render_mode_menu_open = false;
-                self.render_mode_preview = None;
-                Task::none()
-            }
-
-            Message::PreviewRenderMode(mode) => {
-                if self.render_mode_menu_open {
-                    self.render_mode_preview = Some(mode);
-                }
-                Task::none()
-            }
-
-            Message::SetProjection(ortho) => {
-                use crate::scene::Projection;
-                let proj = if ortho {
-                    Projection::Orthographic
-                } else {
-                    Projection::Perspective
-                };
-                let i = self.active_tab;
-                self.tabs[i]
-                    .scene
-                    .set_projection_preserving_frame(proj);
-                self.ribbon.set_ortho(ortho);
-                self.command_line.push_output(if ortho {
-                    "Projection: Orthographic"
-                } else {
-                    "Projection: Perspective"
-                });
-                Task::none()
-            }
-
-            Message::RibbonSelectTab(idx) => {
-                self.ribbon.select(idx);
-                Task::none()
-            }
-
-            Message::SetRibbonCollapseMode(mode) => {
-                self.ribbon.set_collapse_mode(mode);
-                self.ribbon.close_dropdown();
-                self.save_config();
-                Task::none()
-            }
-
-            Message::RibbonToolClick { tool_id, event } => {
-                if self.tabs[self.active_tab].is_start {
-                    Task::none()
-                } else {
-                    self.on_ribbon_tool_click(tool_id, event)
-                }
-            }
-            Message::PluginFileDialogResult { command, path } => {
-                if let Some(path) = path {
-                    // Dispatch "<command> <path>" with original case intact —
-                    // the command line would upper-case the whole string and
-                    // mangle case-sensitive paths on Linux/macOS.
-                    let line = format!("{} {}", command, path.to_string_lossy());
-                    let i = self.active_tab;
-                    if !crate::plugin::try_dispatch(self, i, &line) {
-                        self.command_line
-                            .push_error(crate::tf!("No plugin handled: {command}").as_ref());
-                    }
-                }
-                Task::none()
-            }
-
-            // ── Document tabs ─────────────────────────────────────────────
-            Message::TabNew => {
-                // Preserve the outgoing drawing's Ortho / running OSNAP.
-                self.stamp_header_sysvars(self.active_tab);
-                self.tab_counter += 1;
-                let new_tab = super::document::DocumentTab::new_drawing(self.tab_counter);
-                self.tabs.push(new_tab);
-                self.active_tab = self.tabs.len() - 1;
-                let idx = self.active_tab;
-                // A fresh drawing inherits the app's current Ortho / OSNAP so
-                // creating one doesn't silently reset them (its header default is
-                // 0 = no snaps); saving then persists them into the file.
-                self.stamp_header_sysvars(idx);
-                self.apply_bg_default(idx);
-                self.sync_ribbon_layers();
-                self.sync_ribbon_styles();
-                // #21: reset ribbon Color / Linetype / Lineweight to the
-                // fresh tab's defaults (ByLayer) instead of inheriting the
-                // previous tab's last selection.
-                self.sync_ribbon_from_selection();
-                // A fresh drawing starts with grid/snap off (its tile defaults).
-                self.adopt_view_display(self.active_tab);
-                Task::none()
-            }
-
-            Message::TabSwitch(idx) => {
-                if self.active_modal == Some(super::ModalKind::Recovery) {
-                    return Task::none();
-                }
-                self.layout_list_open = false;
-                self.layout_rename_state = None;
-                if idx < self.tabs.len() {
-                    if idx != self.active_tab {
-                        // The attribute editor is tab-scoped; leaving its tab
-                        // drops it (its handle is that document's, not this one's).
-                        self.cancel_attr_editor();
-                        // Persist the outgoing drawing's Ortho / running OSNAP
-                        // before leaving it, so switching back restores them.
-                        let prev = self.active_tab;
-                        self.stamp_header_sysvars(prev);
-                    }
-                    self.active_tab = idx;
-                    if self.tabs[idx].is_start {
-                        self.ribbon.close_dropdown();
-                    }
-                    if self.tabs[idx].is_start
-                        && matches!(
-                            self.active_modal,
-                            Some(
-                                super::ModalKind::LayoutManager
-                                    | super::ModalKind::LayerStateManager
-                                    | super::ModalKind::LayerStateEditor
-                            )
-                        )
-                    {
-                        self.close_active_modal();
-                    } else if self.active_modal == Some(super::ModalKind::LayerStateEditor) {
-                        self.close_active_modal();
-                    } else if self.active_modal == Some(super::ModalKind::LayerStateManager) {
-                        let mut names: Vec<String> = self.tabs[idx]
-                            .scene
-                            .document
-                            .layer_states()
-                            .into_iter()
-                            .map(|state| state.name)
-                            .collect();
-                        names.sort_by_key(|name| name.to_lowercase());
-                        self.load_layer_state_editor(names.into_iter().next());
-                    }
-                    self.sync_ribbon_layers();
-                    self.sync_ribbon_styles();
-                    // #21: also re-seed ribbon Color / Linetype / Lineweight
-                    // from the newly active tab so they reflect that doc's
-                    // CECOLOR / CELTYPE / CELWEIGHT (or its current selection
-                    // if there is one), not the prior tab's choice.
-                    self.sync_ribbon_from_selection();
-                    // Grid/snap follow the newly active drawing's viewport.
-                    self.adopt_view_display(idx);
-                    // Ortho / running OSNAP follow the newly active drawing.
-                    self.adopt_header_sysvars(idx);
-                    // Shared CJK ideographs follow the newly active drawing's
-                    // language; re-tessellate if it differs from the last. (#141)
-                    if crate::scene::text::web_font::set_cjk_lang_from_codepage(
-                        &self.tabs[idx].scene.document.header.code_page,
-                    ) {
-                        crate::scene::text::ttf_glyph::clear_fallback_cache();
-                        self.tabs[idx]
-                            .scene
-                            .invalidate_text_geometry_dependencies();
-                    }
-                }
-                Task::none()
-            }
-
-            Message::DocTabHover(index) => {
-                self.hovered_doc_tab = index.filter(|&idx| idx < self.tabs.len());
-                Task::none()
-            }
-
-            Message::TabReorder { from, to, after } => {
-                let Some(insertion) =
-                    reorder_insertion_index(from, to, after, self.tabs.len())
-                else {
-                    return Task::none();
-                };
-                if self.tabs.get(from).is_some_and(|tab| tab.is_start)
-                    || self.tabs.get(to).is_some_and(|tab| tab.is_start)
-                {
-                    return Task::none();
-                }
-
-                let active_id = self.tabs[self.active_tab].id;
-                let moved = self.tabs.remove(from);
-                self.tabs.insert(insertion, moved);
-                if let Some(index) = self.tabs.iter().position(|tab| tab.id == active_id) {
-                    self.active_tab = index;
-                }
-                self.hovered_doc_tab = None;
-                Task::none()
-            }
-
-            Message::TabClose(idx) => {
-                self.hovered_doc_tab = None;
-                self.on_tab_close(idx)
-            }
-
-            Message::DocTabSaveAll => self.dispatch_command("SAVEALL"),
-
-            Message::DocTabCloseAll => {
-                let ids = self
-                    .tabs
-                    .iter()
-                    .filter(|tab| !tab.is_start)
-                    .map(|tab| tab.id)
-                    .collect();
-                self.begin_tab_close_queue(ids)
-            }
-
-            Message::DocTabCloseOthers(idx) => {
-                let Some(keep_id) = self.tabs.get(idx).filter(|tab| !tab.is_start).map(|t| t.id)
-                else {
-                    return Task::none();
-                };
-                let switch = self.update(Message::TabSwitch(idx));
-                let ids = self
-                    .tabs
-                    .iter()
-                    .filter(|tab| !tab.is_start && tab.id != keep_id)
-                    .map(|tab| tab.id)
-                    .collect();
-                Task::batch([switch, self.begin_tab_close_queue(ids)])
-            }
-
-            Message::DocTabCopyFullPath(idx) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let Some(path) = self.tabs.get(idx).and_then(|tab| tab.current_path.clone())
-                    else {
-                        self.command_line
-                            .push_error(crate::t!("Save the drawing before copying its file path.").as_ref());
-                        return Task::none();
-                    };
-                    let full_path = path.canonicalize().unwrap_or_else(|_| {
-                        if path.is_absolute() {
-                            path
-                        } else {
-                            std::env::current_dir()
-                                .map(|dir| dir.join(&path))
-                                .unwrap_or(path)
-                        }
-                    });
-                    self.command_line
-                        .push_output(crate::tf!("Copied path: {}", full_path.display()).as_ref());
-                    return iced::clipboard::write(full_path.to_string_lossy().into_owned())
-                        .discard();
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = idx;
-                    self.command_line
-                        .push_error(crate::t!("Full file paths are unavailable in the web application.").as_ref());
-                    Task::none()
-                }
-            }
-
-            Message::DocTabOpenFileLocation(idx) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let Some(path) = self.tabs.get(idx).and_then(|tab| tab.current_path.clone())
-                    else {
-                        self.command_line
-                            .push_error(crate::t!("Save the drawing before opening its file location.").as_ref());
-                        return Task::none();
-                    };
-                    match crate::sys::reveal_in_file_manager(&path) {
-                        Ok(()) => self
-                            .command_line
-                            .push_output(crate::tf!("Opened file location: {}", path.display()).as_ref()),
-                        Err(error) => self
-                            .command_line
-                            .push_error(crate::tf!("Could not open file location: {error}").as_ref()),
-                    }
-                    Task::none()
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = idx;
-                    self.command_line
-                        .push_error(crate::t!("File locations are unavailable in the web application.").as_ref());
-                    Task::none()
-                }
-            }
-
-            Message::CommandInput(s) => {
-                // Space submits (acts like Enter) so a command advances
-                // token-by-token, matching CAD convention. A leading `>` switches
-                // to literal-space mode so an argument containing spaces (a text
-                // string, a path, `UCS Z 90` as one line) can be typed; the `>`
-                // is stripped on submit. (Unfocused Space repeats the last
-                // command via CommandSpace.)
-                // Command-line entry is shown uppercase.
-                let s = s.to_uppercase();
-                // A space submits (acts like Enter). The whole value is handed to
-                // the submit path, which tokenises multi-token lines — so a typed
-                // token, a pasted `LINE 0,0 10,10`, or API-fed text all run their
-                // spaces as step separators. A leading `>` keeps spaces literal.
-                if !self.command_line.literal_spaces && !s.starts_with('>') && s.contains(' ') {
-                    self.command_line.input = s;
-                    return self.update(Message::CommandSubmit);
-                }
-                self.command_line.input = s;
-                self.command_line.autocomplete_cursor = None;
-                self.command_line.cancel_history_navigation();
-                Task::none()
-            }
-
-            Message::CommandAppendChar(s) => self.on_command_append_char(s),
-
-            Message::CommandBackspace => self.on_command_backspace(),
-
-            Message::DynTabNext if self.grip_popup.is_some() => {
-                if let Some(popup) = self.grip_popup.as_mut() {
-                    if !popup.items.is_empty() {
-                        popup.selected = (popup.selected + 1) % popup.items.len();
-                    }
-                }
-                Task::none()
-            }
-
-            Message::DynTabNext => {
-                let i = self.active_tab;
-                let n = self.tabs[i].dyn_fields.len();
-                if n > 0 {
-                    self.tabs[i].dyn_active = (self.tabs[i].dyn_active + 1) % n;
-                    // TAB locks the value just typed — reshape the rubber-band
-                    // to the constrained point now (#356).
-                    self.refresh_active_cmd_preview(i);
-                }
-                self.focus_cmd_input()
-            }
-
-            Message::SplitModelViewport(horizontal) => {
-                let i = self.active_tab;
-                self.tabs[i].scene.split_active_pane(horizontal);
-                self.tabs[i].scene.camera_generation += 1;
-                Task::none()
-            }
-
-            Message::CloseModelViewport => {
-                let i = self.active_tab;
-                self.tabs[i].scene.close_active_pane();
-                self.tabs[i].scene.camera_generation += 1;
-                self.sync_render_mode_to_active_tile(i);
-                self.adopt_view_display(i);
-                Task::none()
-            }
-
-            Message::CommandHistoryPrev => {
-                if self.tabs[self.active_tab]
-                    .properties
-                    .hatch_pattern_picker_open
-                {
-                    return self.update(Message::PropHatchPatternNavigate(-2));
-                }
-                // Grip popup wins first — arrow keys walk its items.
-                if let Some(popup) = self.grip_popup.as_mut() {
-                    if !popup.items.is_empty() {
-                        popup.selected = if popup.selected == 0 {
-                            popup.items.len() - 1
-                        } else {
-                            popup.selected - 1
-                        };
-                    }
-                    return Task::none();
-                }
-                let i = self.active_tab;
-                if !self.command_line.history_navigation_active()
-                    && self.tabs[i].active_cmd.is_none()
-                    && self.command_line.autocomplete_prev()
-                {
-                    return Task::none();
-                }
-                self.command_line.history_prev();
-                iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(
-                    crate::ui::command_line::CMD_INPUT_ID,
-                ))
-            }
-
-            Message::CommandHistoryNext => {
-                if self.tabs[self.active_tab]
-                    .properties
-                    .hatch_pattern_picker_open
-                {
-                    return self.update(Message::PropHatchPatternNavigate(2));
-                }
-                if let Some(popup) = self.grip_popup.as_mut() {
-                    if !popup.items.is_empty() {
-                        popup.selected = (popup.selected + 1) % popup.items.len();
-                    }
-                    return Task::none();
-                }
-                let i = self.active_tab;
-                if !self.command_line.history_navigation_active()
-                    && self.tabs[i].active_cmd.is_none()
-                    && self.command_line.autocomplete_next()
-                {
-                    return Task::none();
-                }
-                self.command_line.history_next();
-                iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(
-                    crate::ui::command_line::CMD_INPUT_ID,
-                ))
-            }
-
-            Message::CommandLineArrowProbe { direction } => {
-                iced::widget::operation::is_focused(iced::widget::Id::new(
-                    crate::ui::command_line::CMD_INPUT_ID,
-                ))
-                .map(move |focused| Message::CommandLineArrowResolved {
-                    direction,
-                    focused,
-                })
-            }
-
-            Message::CommandLineArrowResolved { direction, focused } => {
-                if !focused {
-                    return Task::none();
-                }
-                match direction {
-                    ArrowKey::Up => self.update(Message::CommandHistoryPrev),
-                    ArrowKey::Down => self.update(Message::CommandHistoryNext),
-                    ArrowKey::Left | ArrowKey::Right => Task::none(),
-                }
-            }
-
-            Message::ArrowKeyPressed {
-                direction,
-                shortcut,
-                extend_selection,
-            } => {
-                if self.mtext_editor.is_some() {
-                    match direction {
-                        ArrowKey::Left => self.mtext_caret_move(-1, extend_selection),
-                        ArrowKey::Right => self.mtext_caret_move(1, extend_selection),
-                        ArrowKey::Up => {
-                            self.mtext_caret_move_vertical(1, extend_selection)
-                        }
-                        ArrowKey::Down => {
-                            self.mtext_caret_move_vertical(-1, extend_selection)
-                        }
-                    }
-                    Task::none()
-                } else {
-                    match direction {
-                        ArrowKey::Up => self.update(Message::CommandHistoryPrev),
-                        ArrowKey::Down => self.update(Message::CommandHistoryNext),
-                        ArrowKey::Left | ArrowKey::Right => self.run_shortcut(&shortcut),
-                    }
-                }
-            }
-
-            Message::CommandLiteralToggle => {
-                self.command_line.literal_spaces = !self.command_line.literal_spaces;
-                self.save_config();
-                self.focus_cmd_input()
-            }
-
-            Message::CommandHistoryToggle => {
-                self.command_line.toggle_history();
-                if !self.command_line.history_open {
-                    self.command_history_resizing = false;
-                    self.command_history_drag_last = None;
-                }
-                self.sync_open_command_history();
-                Task::none()
-            }
-
-            Message::CommandHistoryResizeGrab => {
-                if self.command_line.history_open {
-                    self.command_history_resizing = true;
-                    self.command_history_drag_last = None;
-                }
-                Task::none()
-            }
-
-            Message::CommandHistoryResizeMove(point) => {
-                if self.command_history_resizing {
-                    if let Some(last) = self.command_history_drag_last {
-                        let dy = point.y - last.y;
-                        let max_height =
-                            crate::ui::command_line::history_max_height(self.win_size.1);
-                        self.command_line.history_height = (self.command_line.history_height - dy)
-                            .clamp(
-                                crate::ui::command_line::HISTORY_HEIGHT_MIN,
-                                max_height,
-                            );
-                    }
-                    self.command_history_drag_last = Some(point);
-                }
-                Task::none()
-            }
-
-            Message::CommandHistoryResizeRelease => {
-                let changed = self.command_history_resizing;
-                self.command_history_resizing = false;
-                self.command_history_drag_last = None;
-                if changed {
-                    self.save_config();
-                }
-                Task::none()
-            }
-
-            Message::CommandHistoryHeightReset => {
-                self.command_line.history_height =
-                    crate::ui::command_line::HISTORY_HEIGHT_DEFAULT;
-                self.save_config();
-                Task::none()
-            }
-
-            Message::CommandHistoryCopy => {
-                let text = self.command_line.history_plain_text();
-                if text.is_empty() {
-                    Task::none()
-                } else {
-                    iced::clipboard::write(text).discard()
-                }
-            }
-
-            Message::CommandHistoryClear => {
-                self.command_line.clear_history();
-                self.history_content = iced::widget::text_editor::Content::new();
-                Task::none()
-            }
-
-            Message::PerfCopy => {
-                let text = crate::perf::snapshot_text();
-                if text.is_empty() {
-                    Task::none()
-                } else {
-                    iced::clipboard::write(text).discard()
-                }
-            }
-
-            Message::PerfClear => {
-                crate::perf::clear();
-                Task::none()
-            }
-
-            Message::CommandHistoryEdit(action) => {
-                // Read-only: drop edits, keep selection/cursor actions, and
-                // route wheel input to the outer scrollbar. The text editor
-                // remains one selectable buffer while the scrollbar stays
-                // visible and draggable.
-                if let iced::widget::text_editor::Action::Scroll { lines } = action {
-                    iced::widget::operation::scroll_by(
-                        iced::widget::Id::new(crate::ui::command_line::HISTORY_SCROLL_ID),
-                        iced::widget::scrollable::AbsoluteOffset {
-                            x: 0.0,
-                            y: lines as f32 * 14.0,
-                        },
-                    )
-                } else {
-                    if !action.is_edit() {
-                        self.history_content.perform(action);
-                    }
-                    Task::none()
-                }
-            }
-
-            Message::CommandSuggestionPick(cmd) => {
-                self.command_line.input.clear();
-                self.command_line.autocomplete_cursor = None;
-                self.command_line.close_history();
-                self.dispatch_command(&cmd)
-            }
-
-            Message::CommandOptionPick(kw) => {
-                // Clicking an option button feeds its keyword to the active
-                // command through the same path as typed text; an empty keyword
-                // finishes the step like Enter. (#304)
-                self.command_line.input.clear();
-                self.command_line.close_history();
-                if kw.is_empty() {
-                    return self.feed_command(crate::command::StepInput::Enter);
-                }
-                self.feed_active_cmd(&kw);
-                Task::none()
-            }
-
-            Message::CommandSubmit => self.on_command_submit(),
-
-            Message::CommandSpace => {
-                // Space is a literal space inside the MText preview; otherwise
-                // it finalises the active command like Enter.
-                if self.mtext_editor.as_ref().is_some_and(|e| e.show_preview) {
-                    self.mtext_type(" ");
-                    return Task::none();
-                }
-                // A leading `>` (or the persistent `>` toggle) puts the command
-                // line in "literal space" mode so the user can type arguments
-                // that contain spaces; otherwise Space works like Enter. The
-                // typed `>` is stripped on submit.
-                if self.command_line.literal_spaces || self.command_line.input.starts_with('>') {
-                    self.command_line.input.push(' ');
-                    return Task::none();
-                }
-                return self.update(Message::CommandFinalize);
-            }
-            Message::CommandFinalize => self.on_command_finalize(),
-
-            Message::CommandEscape => {
-                let panel = &mut self.tabs[self.active_tab].properties;
-                if panel.hatch_pattern_picker_open {
-                    panel.hatch_pattern_picker_open = false;
-                    panel.hatch_pattern_search.clear();
-                    panel.hatch_pattern_focus = 0;
-                    Task::none()
-                } else {
-                    self.on_command_escape()
-                }
-            }
-
-            Message::Command(cmd) => {
-                // Close viewport context menu if open.
-                let i = self.active_tab;
-                self.tabs[i].scene.selection.borrow_mut().context_menu = None;
-                // Any command also dismisses the Isolate action menu.
-                self.isolate_popup_open = false;
-                // "Pick window" (PLOTWINDOW) from Page Setup needs the backdrop
-                // gone so the viewport pick lands; every other command leaves an
-                // open modal (and its staged edits) untouched.
-                if cmd.trim().eq_ignore_ascii_case("PLOTWINDOW")
-                    || cmd.trim().eq_ignore_ascii_case("PW")
-                {
-                    self.close_active_modal();
-                }
-                self.dispatch_command(&cmd)
-            }
-
-            Message::ToggleLayers => {
-                if self.active_modal == Some(super::ModalKind::Layers) {
-                    self.ribbon.deactivate_tool_if("LAYERS");
-                    self.active_modal = None;
-                    self.reset_modal_geometry();
-                } else {
-                    self.sync_ribbon_layers();
-                    self.active_modal = Some(super::ModalKind::Layers);
-                }
-                Task::none()
-            }
-
-            Message::LayerStateManagerOpen => {
-                let i = self.active_tab;
-                self.ribbon.close_dropdown();
-                if self.tabs[i].is_start {
-                    self.command_line
-                        .push_info(crate::t!("Open or create a drawing to manage layer states.").as_ref());
-                    return Task::none();
-                }
-                let mut names: Vec<String> = self.tabs[i]
-                    .scene
-                    .document
-                    .layer_states()
-                    .into_iter()
-                    .map(|state| state.name)
-                    .collect();
-                names.sort_by_key(|name| name.to_lowercase());
-                self.load_layer_state_editor(names.into_iter().next());
-                self.active_modal = Some(super::ModalKind::LayerStateManager);
-                Task::none()
-            }
-            // ── Layer Translator (#624) ──────────────────────────────────
-            Message::LayerTranslatorLoad => Task::perform(
-                crate::io::pick_layer_standard_path(),
-                |path| match path {
-                    Some(path) => Message::LayerTranslatorLoaded(path),
-                    None => Message::Noop,
-                },
-            ),
-            Message::LayerTranslatorLoaded(path) => {
-                use crate::modules::draw::layers::laytrans;
-                match laytrans::load_targets(&path) {
-                    Ok(targets) => {
-                        let state = self.layer_translator.get_or_insert_with(Default::default);
-                        state.source_file = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        state.targets = targets;
-                        // A target set that no longer contains a mapped name
-                        // would translate onto nothing.
-                        let names: Vec<String> =
-                            state.targets.iter().map(|t| t.name.clone()).collect();
-                        state
-                            .mappings
-                            .retain(|m| names.iter().any(|n| n.eq_ignore_ascii_case(&m.to)));
-                        state.selected_to = None;
-                    }
-                    Err(why) => self
-                        .command_line
-                        .push_error(crate::tf!("LAYTRANS: {why}.").as_ref()),
-                }
-                Task::none()
-            }
-            Message::LayerTranslatorSelectFrom(name) => {
-                if let Some(state) = self.layer_translator.as_mut() {
-                    state.selected_from = Some(name);
-                }
-                Task::none()
-            }
-            Message::LayerTranslatorSelectTo(name) => {
-                if let Some(state) = self.layer_translator.as_mut() {
-                    state.selected_to = Some(name);
-                }
-                Task::none()
-            }
-            Message::LayerTranslatorMap => {
-                use crate::modules::draw::layers::laytrans::Mapping;
-                if let Some(state) = self.layer_translator.as_mut() {
-                    if let (Some(from), Some(to)) =
-                        (state.selected_from.take(), state.selected_to.clone())
-                    {
-                        state.mappings.retain(|m| !m.from.eq_ignore_ascii_case(&from));
-                        state.mappings.push(Mapping { from, to });
-                    }
-                }
-                Task::none()
-            }
-            Message::LayerTranslatorMapSame => {
-                use crate::modules::draw::layers::laytrans;
-                let i = self.active_tab;
-                let current = self.tabs[i].active_layer.clone();
-                let sources = laytrans::source_layers(&self.tabs[i].scene, &current);
-                if let Some(state) = self.layer_translator.as_mut() {
-                    for mapping in laytrans::map_same(&sources, &state.targets) {
-                        if !state
-                            .mappings
-                            .iter()
-                            .any(|m| m.from.eq_ignore_ascii_case(&mapping.from))
-                        {
-                            state.mappings.push(mapping);
-                        }
-                    }
-                }
-                Task::none()
-            }
-            Message::LayerTranslatorUnmap(from) => {
-                if let Some(state) = self.layer_translator.as_mut() {
-                    state.mappings.retain(|m| m.from != from);
-                }
-                Task::none()
-            }
-            Message::LayerTranslatorForceByLayer(value) => {
-                if let Some(state) = self.layer_translator.as_mut() {
-                    state.force_bylayer = value;
-                }
-                Task::none()
-            }
-            Message::LayerTranslatorWriteLog(value) => {
-                if let Some(state) = self.layer_translator.as_mut() {
-                    state.write_log = value;
-                }
-                Task::none()
-            }
-            Message::LayerTranslatorSaveMappings => Task::perform(
-                crate::io::pick_layer_mapping_path(true),
-                |path| match path {
-                    Some(path) => Message::LayerTranslatorMappingsPath(path, true),
-                    None => Message::Noop,
-                },
-            ),
-            Message::LayerTranslatorLoadMappings => Task::perform(
-                crate::io::pick_layer_mapping_path(false),
-                |path| match path {
-                    Some(path) => Message::LayerTranslatorMappingsPath(path, false),
-                    None => Message::Noop,
-                },
-            ),
-            Message::LayerTranslatorMappingsPath(path, save) => {
-                self.layer_translator_mappings_file(&path, save);
-                Task::none()
-            }
-            Message::LayerTranslatorTranslate => {
-                use crate::modules::draw::layers::laytrans;
-                let Some(state) = self.layer_translator.take() else {
-                    return Task::none();
-                };
-                self.active_modal = None;
-                let i = self.active_tab;
-                let current = self.tabs[i].active_layer.clone();
-                self.push_undo_snapshot(i, "LAYTRANS");
-                let report = laytrans::translate(
-                    &mut self.tabs[i].scene,
-                    &state.mappings,
-                    &state.targets,
-                    &current,
-                    laytrans::Options {
-                        force_bylayer: state.force_bylayer,
-                    },
-                );
-                let write_log = state.write_log;
-                let task = self.finish_layer_translation(i, report);
-                if write_log {
-                    self.write_layer_translation_log(i);
-                }
-                task
-            }
-            Message::LayerStateManagerSelect(name) => {
-                self.load_layer_state_editor(Some(name));
-                Task::none()
-            }
-            Message::LayerStateManagerNew => {
-                self.load_layer_state_editor(None);
-                Task::none()
-            }
-            Message::LayerStateManagerFilter(value) => {
-                self.layer_state_filter = value;
-                Task::none()
-            }
-            Message::LayerStateManagerName(value) => {
-                self.layer_state_name_buf = value;
-                Task::none()
-            }
-            Message::LayerStateManagerDescription(value) => {
-                self.layer_state_description_buf = value;
-                Task::none()
-            }
-            Message::LayerStateManagerSave => {
-                let i = self.active_tab;
-                let name = self.layer_state_name_buf.trim().to_string();
-                if name.is_empty() {
-                    self.command_line
-                        .push_error(crate::t!("Layer state name cannot be empty.").as_ref());
-                    return Task::none();
-                }
-                let old_name = self.layer_state_selected.clone();
-                let duplicate = self.tabs[i]
-                    .scene
-                    .document
-                    .layer_states()
-                    .into_iter()
-                    .any(|state| {
-                        state.name.eq_ignore_ascii_case(&name)
-                            && old_name
-                                .as_deref()
-                                .is_none_or(|old| !state.name.eq_ignore_ascii_case(old))
-                    });
-                if duplicate {
-                    self.command_line
-                        .push_error(crate::tf!("Layer state \"{name}\" already exists.").as_ref());
-                    return Task::none();
-                }
-
-                self.push_undo_snapshot(i, "LAYERSTATE SAVE");
-                if let Some(old_name) = old_name.as_deref() {
-                    if !old_name.eq_ignore_ascii_case(&name) {
-                        self.tabs[i]
-                            .scene
-                            .document
-                            .rename_layer_state(old_name, &name);
-                    }
-                }
-                self.tabs[i].scene.document.capture_layer_state(
-                    &name,
-                    self.layer_state_description_buf.trim(),
-                );
-                self.tabs[i].dirty = true;
-                self.layer_state_selected = Some(name.clone());
-                self.layer_state_name_buf = name.clone();
-                self.command_line
-                    .push_output(crate::tf!("LAYERSTATE: saved \"{name}\" in the drawing.").as_ref());
-                Task::none()
-            }
-            Message::LayerStateManagerRestore => {
-                let i = self.active_tab;
-                let Some(name) = self.layer_state_selected.clone() else {
-                    return Task::none();
-                };
-                let layer_names: Vec<String> = self.tabs[i]
-                    .scene
-                    .document
-                    .layers
-                    .iter()
-                    .map(|layer| layer.name.clone())
-                    .collect();
-                self.push_undo_snapshot(i, "LAYERSTATE RESTORE");
-                let restored = self.tabs[i]
-                    .scene
-                    .document
-                    .restore_layer_state(&name)
-                    .unwrap_or(0);
-                let active = self.tabs[i]
-                    .scene
-                    .document
-                    .header
-                    .current_layer_name
-                    .clone();
-                self.tabs[i].active_layer = active;
-                self.tabs[i]
-                    .scene
-                    .invalidate_layer_dependencies(&layer_names);
-                self.tabs[i].dirty = true;
-                self.refresh_layer_panel();
-                self.command_line.push_output(crate::tf!(
-                    "LAYERSTATE: restored \"{name}\" ({restored} layer(s))."
-                ).as_ref());
-                Task::none()
-            }
-            Message::LayerStateManagerDelete => {
-                let i = self.active_tab;
-                let Some(name) = self.layer_state_selected.clone() else {
-                    return Task::none();
-                };
-                self.push_undo_snapshot(i, "LAYERSTATE DELETE");
-                if self.tabs[i].scene.document.delete_layer_state(&name) {
-                    self.tabs[i].dirty = true;
-                    let mut names: Vec<String> = self.tabs[i]
-                        .scene
-                        .document
-                        .layer_states()
-                        .into_iter()
-                        .map(|state| state.name)
-                        .collect();
-                    names.sort_by_key(|name| name.to_lowercase());
-                    self.load_layer_state_editor(names.into_iter().next());
-                    self.command_line
-                        .push_output(crate::tf!("LAYERSTATE: deleted \"{name}\".").as_ref());
-                }
-                Task::none()
-            }
-            Message::LayerStateManagerEdit => {
-                let i = self.active_tab;
-                let Some(name) = self.layer_state_selected.clone() else {
-                    return Task::none();
-                };
-                let Some(state) = self.tabs[i].scene.document.layer_state(&name) else {
-                    self.command_line
-                        .push_error(crate::tf!("Layer state \"{name}\" was not found.").as_ref());
-                    return Task::none();
-                };
-                self.layer_state_edit_draft = Some(state);
-                self.layer_state_edit_filter.clear();
-                self.layer_state_edit_color_open = None;
-                self.active_modal = Some(super::ModalKind::LayerStateEditor);
-                Task::none()
-            }
-            Message::LayerStateEditorMaskToggle(property) => {
-                let flag = match property {
-                    super::LayerStateProperty::On => acadrust::LayerStateMask::ON,
-                    super::LayerStateProperty::Frozen => acadrust::LayerStateMask::FROZEN,
-                    super::LayerStateProperty::Locked => acadrust::LayerStateMask::LOCKED,
-                    super::LayerStateProperty::Plot => acadrust::LayerStateMask::PLOT,
-                    super::LayerStateProperty::NewViewport => {
-                        acadrust::LayerStateMask::NEW_VIEWPORT
-                    }
-                    super::LayerStateProperty::Color => acadrust::LayerStateMask::COLOR,
-                    super::LayerStateProperty::LineType => acadrust::LayerStateMask::LINE_TYPE,
-                    super::LayerStateProperty::LineWeight => {
-                        acadrust::LayerStateMask::LINE_WEIGHT
-                    }
-                    super::LayerStateProperty::PlotStyle => acadrust::LayerStateMask::PLOT_STYLE,
-                    super::LayerStateProperty::Transparency => {
-                        acadrust::LayerStateMask::TRANSPARENCY
-                    }
-                };
-                if let Some(state) = self.layer_state_edit_draft.as_mut() {
-                    state.mask =
-                        acadrust::LayerStateMask::from_bits(state.mask.bits() ^ flag.bits());
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorLayerFlagToggle(index, flag) => {
-                let Some(layer) = self
-                    .layer_state_edit_draft
-                    .as_mut()
-                    .and_then(|state| state.layers.get_mut(index))
-                else {
-                    return Task::none();
-                };
-                match flag {
-                    super::LayerStateLayerFlag::On => layer.off = !layer.off,
-                    super::LayerStateLayerFlag::Frozen => layer.frozen = !layer.frozen,
-                    super::LayerStateLayerFlag::Locked => layer.locked = !layer.locked,
-                    super::LayerStateLayerFlag::Plot => layer.plottable = !layer.plottable,
-                    super::LayerStateLayerFlag::NewViewport => {
-                        layer.new_viewport_frozen = !layer.new_viewport_frozen
-                    }
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorLayerColorToggle(index) => {
-                self.layer_state_edit_color_open = if self.layer_state_edit_color_open == Some(index)
-                {
-                    None
-                } else {
-                    Some(index)
-                };
-                Task::none()
-            }
-            Message::LayerStateEditorLayerColor(index, color) => {
-                if let Some(layer) = self
-                    .layer_state_edit_draft
-                    .as_mut()
-                    .and_then(|state| state.layers.get_mut(index))
-                {
-                    layer.color = color;
-                }
-                self.layer_state_edit_color_open = None;
-                Task::none()
-            }
-            Message::LayerStateEditorLayerLinetype(index, value) => {
-                if let Some(layer) = self
-                    .layer_state_edit_draft
-                    .as_mut()
-                    .and_then(|state| state.layers.get_mut(index))
-                {
-                    layer.line_type = value;
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorLayerLineweight(index, value) => {
-                if let Some(layer) = self
-                    .layer_state_edit_draft
-                    .as_mut()
-                    .and_then(|state| state.layers.get_mut(index))
-                {
-                    layer.line_weight = value;
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorLayerPlotStyle(index, value) => {
-                if let Some(layer) = self
-                    .layer_state_edit_draft
-                    .as_mut()
-                    .and_then(|state| state.layers.get_mut(index))
-                {
-                    layer.plot_style = value;
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorLayerTransparency(index, value) => {
-                if let Some(layer) = self
-                    .layer_state_edit_draft
-                    .as_mut()
-                    .and_then(|state| state.layers.get_mut(index))
-                {
-                    layer.transparency = value;
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorName(value) => {
-                if let Some(state) = self.layer_state_edit_draft.as_mut() {
-                    state.name = value;
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorDescription(value) => {
-                if let Some(state) = self.layer_state_edit_draft.as_mut() {
-                    state.description = value;
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorCurrentLayer(value) => {
-                if let Some(state) = self.layer_state_edit_draft.as_mut() {
-                    state.current_layer = value;
-                }
-                Task::none()
-            }
-            Message::LayerStateEditorFilter(value) => {
-                self.layer_state_edit_filter = value;
-                Task::none()
-            }
-            Message::LayerStateEditorSave => {
-                let i = self.active_tab;
-                let Some(draft) = self.layer_state_edit_draft.as_ref() else {
-                    return Task::none();
-                };
-                let name = draft.name.trim().to_string();
-                if name.is_empty() {
-                    self.command_line
-                        .push_error(crate::t!("Layer state name cannot be empty.").as_ref());
-                    return Task::none();
-                }
-                let old_name = self.layer_state_selected.clone();
-                let duplicate = self.tabs[i]
-                    .scene
-                    .document
-                    .layer_states()
-                    .into_iter()
-                    .any(|state| {
-                        state.name.eq_ignore_ascii_case(&name)
-                            && old_name
-                                .as_deref()
-                                .is_none_or(|old| !state.name.eq_ignore_ascii_case(old))
-                    });
-                if duplicate {
-                    self.command_line
-                        .push_error(crate::tf!("Layer state \"{name}\" already exists.").as_ref());
-                    return Task::none();
-                }
-                let Some(state) = self.layer_state_edit_draft.take() else {
-                    return Task::none();
-                };
-                let mut state = state;
-                state.name.clone_from(&name);
-                state.description = state.description.trim().to_string();
-                let description = state.description.clone();
-                self.push_undo_snapshot(i, "LAYERSTATE EDIT");
-                if let Some(old_name) = old_name.as_deref() {
-                    if !old_name.eq_ignore_ascii_case(&name) {
-                        self.tabs[i]
-                            .scene
-                            .document
-                            .rename_layer_state(old_name, &name);
-                    }
-                }
-                self.tabs[i].scene.document.store_layer_state(state);
-                self.tabs[i].dirty = true;
-                self.layer_state_selected = Some(name.clone());
-                self.layer_state_name_buf = name.clone();
-                self.layer_state_description_buf = description;
-                self.layer_state_edit_filter.clear();
-                self.layer_state_edit_color_open = None;
-                self.active_modal = Some(super::ModalKind::LayerStateManager);
-                self.command_line
-                    .push_output(crate::tf!("LAYERSTATE: updated \"{name}\".").as_ref());
-                Task::none()
-            }
-            Message::LayerStateEditorCancel => {
-                self.layer_state_edit_draft = None;
-                self.layer_state_edit_filter.clear();
-                self.layer_state_edit_color_open = None;
-                self.active_modal = Some(super::ModalKind::LayerStateManager);
-                Task::none()
-            }
-
-            Message::WindowCloseRequested(id) => {
-                if self.main_window == Some(id) {
-                    if self.tabs.iter().any(|t| t.dirty) {
-                        self.pending_close = Some(super::PendingClose::Quit);
-                        return self.open_unsaved_dialog_window();
-                    }
-                    return self.exit_app();
-                }
-                Task::none()
-            }
-
-            Message::OsWindowClosed(id) => {
-                // Only the main window exists now; all dialogs are in-canvas
-                // modals (Plan B). Closing it exits.
-                if self.main_window == Some(id) {
-                    return self.exit_app();
-                }
-                Task::none()
-            }
-
-            // ── Layer panel messages ───────────────────────────────────────
-            Message::LayerToggleVisible(idx) => {
-                let i = self.active_tab;
-                // New state = toggle of the clicked row, applied to every target
-                // (the whole selection when the clicked row is part of it) (#236).
-                let on = self.tabs[i].layers.layers.get(idx).map(|l| !l.visible);
-                let targets = self.layer_row_action_targets(i, idx);
-                if let Some(on) = on {
-                    if !targets.is_empty() {
-                        let undo = self.begin_layer_undo(i, "LAYER OFF/ON", &targets);
-                        for name in &targets {
-                            if let Some(dl) = self.tabs[i].scene.document.layers.get_mut(name) {
-                                dl.flags.off = !on;
-                            }
-                            if let Some(pl) =
-                                self.tabs[i].layers.layers.iter_mut().find(|l| &l.name == name)
-                            {
-                                pl.visible = on;
-                            }
-                        }
-                        self.tabs[i].scene.invalidate_layer_dependencies(&targets);
-                        self.tabs[i].dirty = true;
-                        self.commit_layer_undo(i, undo);
-                        self.command_line.push_output(crate::tf!(
-                            "{} layer(s) turned {}",
-                            targets.len(),
-                            if on { "on" } else { "off" }
-                        ).as_ref());
-                        self.sync_ribbon_layers();
-                    }
-                }
-                Task::none()
-            }
-
-            Message::LayerSort(col) => {
-                let i = self.active_tab;
-                self.tabs[i].layers.sort_by(col);
-                // Keep the ribbon dropdown's order (and its toggle indices) in
-                // step with the re-sorted manager table.
-                self.sync_ribbon_layers();
-                Task::none()
-            }
-
-            Message::LayerToggleLock(idx) => {
-                let i = self.active_tab;
-                let locked = self.tabs[i].layers.layers.get(idx).map(|l| !l.locked);
-                let targets = self.layer_row_action_targets(i, idx);
-                if let Some(locked) = locked {
-                    if !targets.is_empty() {
-                        let undo = self.begin_layer_undo(i, "LAYER LOCK/UNLOCK", &targets);
-                        for name in &targets {
-                            if let Some(dl) = self.tabs[i].scene.document.layers.get_mut(name) {
-                                dl.flags.locked = locked;
-                            }
-                            if let Some(pl) =
-                                self.tabs[i].layers.layers.iter_mut().find(|l| &l.name == name)
-                            {
-                                pl.locked = locked;
-                            }
-                        }
-                        // Lock state affects editability, not rendered geometry.
-                        self.tabs[i].dirty = true;
-                        self.commit_layer_undo(i, undo);
-                        self.command_line.push_output(crate::tf!(
-                            "{} layer(s) {}",
-                            targets.len(),
-                            if locked { "locked" } else { "unlocked" }
-                        ).as_ref());
-                        self.sync_ribbon_layers();
-                    }
-                }
-                Task::none()
-            }
-
-            Message::LayerToggleFreeze(idx) => {
-                let i = self.active_tab;
-                let frozen = self.tabs[i].layers.layers.get(idx).map(|l| !l.frozen);
-                let targets = self.layer_row_action_targets(i, idx);
-                if let Some(frozen) = frozen {
-                    if !targets.is_empty() {
-                        let undo = self.begin_layer_undo(i, "LAYER FREEZE", &targets);
-                        for name in &targets {
-                            if let Some(dl) = self.tabs[i].scene.document.layers.get_mut(name) {
-                                if frozen {
-                                    dl.freeze();
-                                } else {
-                                    dl.thaw();
-                                }
-                            }
-                            if let Some(pl) =
-                                self.tabs[i].layers.layers.iter_mut().find(|l| &l.name == name)
-                            {
-                                pl.frozen = frozen;
-                            }
-                        }
-                        self.tabs[i].scene.invalidate_layer_dependencies(&targets);
-                        self.tabs[i].dirty = true;
-                        self.commit_layer_undo(i, undo);
-                        self.command_line.push_output(crate::tf!(
-                            "{} layer(s) {}",
-                            targets.len(),
-                            if frozen { "frozen" } else { "thawed" }
-                        ).as_ref());
-                        self.sync_ribbon_layers();
-                    }
-                }
-                Task::none()
-            }
-
-            Message::LayerToggleVpFreeze(layer_idx, vp_col_idx) => {
-                self.on_layer_toggle_vp_freeze(layer_idx, vp_col_idx)
-            }
-
-            Message::LayerNew => self.on_layer_new(),
-
-            Message::LayerDelete => self.on_layer_delete(),
-
-            Message::LayerDeleteConfirm => self.on_layer_delete_confirm(),
-
-            Message::LayerSetCurrent => self.on_layer_set_current(),
-
-            Message::LayerSelect(idx) => {
-                let i = self.active_tab;
-                if self.tabs[i].layers.editing.is_some() {
-                    return Task::done(Message::LayerRenameCommit);
-                }
-                let (shift, ctrl) = (self.shift_down, self.ctrl_down);
-                let panel = &mut self.tabs[i].layers;
-                if ctrl {
-                    // Ctrl/Cmd-click toggles this row in the selection.
-                    if let Some(pos) = panel.selected_multi.iter().position(|&x| x == idx) {
-                        panel.selected_multi.remove(pos);
-                    } else {
-                        panel.selected_multi.push(idx);
-                    }
-                } else if shift {
-                    // Shift-click selects the range from the anchor to here.
-                    let anchor = panel.selected.unwrap_or(idx);
-                    let (lo, hi) = (anchor.min(idx), anchor.max(idx));
-                    panel.selected_multi = (lo..=hi).collect();
-                } else if !panel.selected_multi.contains(&idx) {
-                    // Plain click collapses to this row — but NOT when it is
-                    // already part of a multi-selection, so clicking a property
-                    // combo (linetype / lineweight) on one of the selected rows
-                    // keeps the selection and the edit stays bulk (#236).
-                    panel.selected_multi = vec![idx];
-                }
-                panel.selected = Some(idx);
-                Task::none()
-            }
-
-            Message::LayerRenameStart(idx) => {
-                let i = self.active_tab;
-                self.tabs[i].layers.selected = Some(idx);
-                self.tabs[i].layers.selected_multi = vec![idx];
-                if let Some(layer) = self.tabs[i].layers.layers.get(idx) {
-                    self.tabs[i].layers.edit_buf = layer.name.clone();
-                }
-                self.tabs[i].layers.editing = Some(idx);
-                Task::none()
-            }
-
-            Message::LayerRenameEdit(s) => {
-                let i = self.active_tab;
-                self.tabs[i].layers.edit_buf = s;
-                Task::none()
-            }
-
-            Message::LayerRenameCommit => self.on_layer_rename_commit(),
-
-            Message::LayerColorPickerToggle(idx) => {
-                let i = self.active_tab;
-                let panel = &mut self.tabs[i].layers;
-                if panel.color_picker_row == Some(idx) {
-                    panel.color_picker_row = None;
-                    panel.color_full_palette = false;
-                } else {
-                    panel.color_picker_row = Some(idx);
-                    panel.color_full_palette = false;
-                    panel.selected = Some(idx);
-                    // Opening the swatch on a row outside the current
-                    // multi-selection narrows to just that row; on a selected
-                    // row it keeps the multi-selection so the pick applies to all.
-                    if !panel.selected_multi.contains(&idx) {
-                        panel.selected_multi = vec![idx];
-                    }
-                }
-                Task::none()
-            }
-
-            Message::LayerColorMorePalette => {
-                let i = self.active_tab;
-                self.tabs[i].layers.color_full_palette = !self.tabs[i].layers.color_full_palette;
-                Task::none()
-            }
-
-            Message::LayerColorSet(color) => {
-                let i = self.active_tab;
-                // Apply to every selected layer (multi-select), not just one.
-                let names = self.selected_layer_names(i);
-                if !names.is_empty() {
-                    let undo = self.begin_layer_undo(i, "LAYER COLOR", &names);
-                    for name in &names {
-                        if let Some(dl) = self.tabs[i].scene.document.layers.get_mut(name) {
-                            dl.color = color;
-                        }
-                    }
-                    for pl in self.tabs[i].layers.layers.iter_mut() {
-                        if names.contains(&pl.name) {
-                            pl.color = color;
-                        }
-                    }
-                    self.tabs[i].dirty = true;
-                    self.commit_layer_undo(i, undo);
-                    // ByLayer color is baked into the cached wires at
-                    // tessellation time, so bump the geometry epoch to
-                    // invalidate the wire cache and repaint with the new color.
-                    self.tabs[i].scene.invalidate_layer_dependencies(&names);
-                    self.tabs[i].layers.color_picker_row = None;
-                    self.tabs[i].layers.color_full_palette = false;
-                    self.sync_ribbon_layers();
-                }
-                Task::none()
-            }
-
-            Message::LayerLinetypeSet(lt) => {
-                let i = self.active_tab;
-                let names = self.selected_layer_names(i);
-                if !names.is_empty() {
-                    let undo = self.begin_layer_undo(i, "LAYER LINETYPE", &names);
-                    for name in &names {
-                        if let Some(dl) = self.tabs[i].scene.document.layers.get_mut(name) {
-                            dl.line_type = lt.clone();
-                        }
-                    }
-                    for pl in self.tabs[i].layers.layers.iter_mut() {
-                        if names.contains(&pl.name) {
-                            pl.linetype = lt.clone();
-                        }
-                    }
-                    self.tabs[i].dirty = true;
-                    self.commit_layer_undo(i, undo);
-                    // Linetype is baked into the cached wires; repaint.
-                    self.tabs[i].scene.invalidate_layer_dependencies(&names);
-                }
-                Task::none()
-            }
-
-            Message::LayerLineweightSet(lw) => {
-                let i = self.active_tab;
-                let names = self.selected_layer_names(i);
-                if !names.is_empty() {
-                    let undo = self.begin_layer_undo(i, "LAYER LINEWEIGHT", &names);
-                    for name in &names {
-                        if let Some(dl) = self.tabs[i].scene.document.layers.get_mut(name) {
-                            dl.line_weight = lw;
-                        }
-                    }
-                    for pl in self.tabs[i].layers.layers.iter_mut() {
-                        if names.contains(&pl.name) {
-                            pl.lineweight = lw;
-                        }
-                    }
-                    self.tabs[i].dirty = true;
-                    self.commit_layer_undo(i, undo);
-                    // Lineweight is baked into the cached wires; repaint.
-                    self.tabs[i].scene.invalidate_layer_dependencies(&names);
-                }
-                Task::none()
-            }
-
-            Message::LayerTransparencyEdit(idx, s) => {
-                let i = self.active_tab;
-                let val = if let Ok(v) = s.parse::<i32>() {
-                    Some(v.clamp(0, 90))
-                } else if s.is_empty() {
-                    Some(0)
-                } else {
-                    None
-                };
-                // Apply the edited transparency to every selected layer (#236).
-                if let Some(v) = val {
-                    let targets = self.layer_row_action_targets(i, idx);
-                    for name in &targets {
-                        if let Some(layer) =
-                            self.tabs[i].scene.document.layers.get_mut(name)
-                        {
-                            layer.transparency =
-                                acadrust::types::Transparency::from_percent(v as f64 / 100.0);
-                        }
-                        if let Some(pl) =
-                            self.tabs[i].layers.layers.iter_mut().find(|l| &l.name == name)
-                        {
-                            pl.transparency = v;
-                        }
-                    }
-                    if !targets.is_empty() {
-                        self.tabs[i].scene.invalidate_layer_dependencies(&targets);
-                        self.tabs[i].dirty = true;
-                    }
-                }
-                Task::none()
-            }
-
-            // ── Cursor / viewport messages ─────────────────────────────────
-            Message::CursorMoved(p, viewport) => self.on_cursor_moved(p, viewport),
-
-            Message::ViewportMove(p) => self.on_viewport_move(p),
-
-            Message::ViewportExit => self.on_viewport_exit(),
-
-            // ── Per-pane Model viewport ───────────────────────────────────
-            Message::PaneResized(ev) => self.on_pane_resized(ev),
-            Message::PaneClicked(pane) => self.on_pane_clicked(pane),
-            Message::PaneDragged(ev) => self.on_pane_dragged(ev),
-            Message::PaneMove(idx, local) => {
-                if self.color_pick_target.is_some() {
-                    return Task::none();
-                }
-                let p = self.pane_canvas_point(idx, local);
-                // While dragging a pane, just track the cursor (no focus swap or
-                // snap) so the drop target reads cleanly.
-                if self.pane_move_from.is_some() {
-                    self.tabs[self.active_tab]
-                        .scene
-                        .selection
-                        .borrow_mut()
-                        .last_move_pos = Some(p);
-                    return Task::none();
-                }
-                self.focus_model_pane(idx);
-                self.on_viewport_move(p)
-            }
-            Message::PaneMoveStart => {
-                let i = self.active_tab;
-                self.pane_move_from = Some(self.tabs[i].scene.active_model_tile.get());
-                Task::none()
-            }
-            Message::PanePress(idx) => {
-                // A fresh press ends any stale (un-dropped) pane move.
-                self.pane_move_from = None;
-                self.focus_model_pane(idx);
-                self.on_viewport_left_press()
-            }
-            Message::PaneRelease(idx) => {
-                // Finishing a pane-move drag: swap the source pane with the one
-                // released over, instead of the normal release handling.
-                if let Some(from) = self.pane_move_from.take() {
-                    let i = self.active_tab;
-                    self.tabs[i].scene.swap_model_panes(from, idx);
-                    self.tabs[i].scene.camera_generation += 1;
-                    return Task::none();
-                }
-                self.focus_model_pane(idx);
-                self.on_viewport_left_release()
-            }
-            Message::PaneRightPress(idx) => {
-                self.focus_model_pane(idx);
-                self.update(Message::ViewportRightPress)
-            }
-            Message::PaneRightRelease(idx) => {
-                self.focus_model_pane(idx);
-                self.update(Message::ViewportRightRelease)
-            }
-            Message::PaneMiddlePress(idx) => {
-                self.focus_model_pane(idx);
-                self.update(Message::ViewportMiddlePress)
-            }
-            Message::PaneMiddleRelease(idx) => {
-                self.focus_model_pane(idx);
-                self.update(Message::ViewportMiddleRelease)
-            }
-            Message::PaneScroll(idx, d) => {
-                self.focus_model_pane(idx);
-                self.update(Message::ViewportScroll(d))
-            }
-
-            Message::ViewportLeftPress => self.on_viewport_left_press(),
-
-            Message::ViewportLeftRelease => self.on_viewport_left_release(),
-
-            Message::ViewportRightPress => {
-                let i = self.active_tab;
-                self.ribbon.close_dropdown();
-                // Shift+RMB: the one-shot snap override menu at the cursor —
-                // pick a snap for just the next point, then it expires (#337).
-                if self.shift_down {
-                    let pos = self.tabs[i].scene.selection.borrow().last_move_pos;
-                    if let Some(p) = pos {
-                        self.snap_override_popup = Some(p);
-                    }
-                    return Task::none();
-                }
-                let mut sel = self.tabs[i].scene.selection.borrow_mut();
-                let Some(p) = sel.last_move_pos else {
-                    return Task::none();
-                };
-                sel.context_menu = None;
-                sel.right_down = true;
-                sel.right_press_pos = Some(p);
-                sel.right_press_time = Some(iced::time::Instant::now());
-                sel.right_last_pos = Some(p);
-                sel.right_dragging = false;
-                Task::none()
-            }
-
-            Message::ViewportRightRelease => {
-                let i = self.active_tab;
-                let mut sel = self.tabs[i].scene.selection.borrow_mut();
-                let Some(click_pos) = sel.last_move_pos else {
-                    return Task::none();
-                };
-                if !sel.right_down {
-                    return Task::none();
-                }
-                let was_click = !sel.right_dragging;
-                sel.right_down = false;
-                sel.right_press_pos = None;
-                sel.right_press_time = None;
-                sel.right_last_pos = None;
-                sel.right_dragging = false;
-                sel.orbit_pivot = None;
-                if !was_click {
-                    return Task::none();
-                }
-                // A command name (or option keyword / value) typed into the
-                // command line but not yet entered runs on right-click, exactly
-                // as pressing Enter would. Route through CommandFinalize — the
-                // canonical Enter action — so the same MText / grip-popup guards
-                // apply and a non-empty line is forwarded to the submit path.
-                // Without this the typed text would be swallowed by the context
-                // menu (when idle) or the Enter cycle. Every other right-click
-                // behaviour below is unchanged and only applies when the command
-                // line is empty. Pending text always runs and resets the Enter
-                // cycle so the next right-click acts as Enter again.
-                if !self.command_line.input.trim().is_empty() {
-                    sel.right_click_entered = false;
-                    drop(sel);
-                    return self.update(Message::CommandFinalize);
-                }
-                // A right-click (no orbit). While a command is active the first
-                // right-click acts as Enter (commit / close); a second
-                // consecutive right-click opens the context menu instead. When
-                // idle it always opens the menu. (Right-drag, handled above,
-                // always orbits.) Any other interaction — a left-click pick or a
-                // new command — resets the cycle so the next right-click is Enter.
-                if self.tabs[i].active_cmd.is_some() && !sel.right_click_entered {
-                    sel.right_click_entered = true;
-                    drop(sel);
-                    return self.update(Message::CommandFinalize);
-                }
-                sel.right_click_entered = false;
-                sel.context_menu = Some(click_pos);
-                sel.draworder_submenu = false;
-                Task::none()
-            }
-
-            Message::ViewportMiddlePress => self.on_viewport_middle_press(),
-
-            Message::ViewportMiddleRelease => {
-                let i = self.active_tab;
-                let mut sel = self.tabs[i].scene.selection.borrow_mut();
-                sel.middle_down = false;
-                sel.middle_last_pos = None;
-                // End of a Shift+MMB orbit — drop the captured pivot so the next
-                // gesture recomputes it against the current selection. (#229)
-                sel.orbit_pivot = None;
-                drop(sel);
-                self.arm_hover_after_navigation(i);
-                Task::none()
-            }
-
-            Message::ViewportScroll(delta) => self.on_viewport_scroll(delta),
-
-            Message::ViewportClick(viewport) => self.on_viewport_click(viewport),
-
-            Message::WindowResized(w, h) => {
-                self.vp_size = ((w - 440.0).max(200.0), h);
-                self.win_size = (w, h);
-                Task::none()
-            }
-
-            Message::ViewCubeSnap(region) => self.on_view_cube_snap(region),
-            Message::ViewCubeSnapWorld(region) => self.on_view_cube_snap_world(region),
-
-            Message::ViewCubeHome => {
-                let i = self.active_tab;
-                self.clear_navigation_hover(i);
-                self.tabs[i].scene.remember_current_view();
-                let r_ucs = self.tabs[i].scene.viewcube_ucs_mat();
-                if self.tabs[i].scene.active_viewport.is_some() {
-                    self.tabs[i]
-                        .scene
-                        .mutate_active_viewport_camera(|c| c.home_view(r_ucs));
-                } else {
-                    self.tabs[i].scene.camera.borrow_mut().home_view(r_ucs);
-                }
-                self.tabs[i].scene.camera_generation += 1;
-                self.command_line.push_output(crate::t!("View: Home").as_ref());
-                Task::none()
-            }
-
-            Message::ViewCubeRoll(cw) => {
-                let i = self.active_tab;
-                self.clear_navigation_hover(i);
-                self.tabs[i].scene.remember_current_view();
-                let ang = if cw {
-                    std::f32::consts::FRAC_PI_2
-                } else {
-                    -std::f32::consts::FRAC_PI_2
-                };
-                if self.tabs[i].scene.active_viewport.is_some() {
-                    self.tabs[i]
-                        .scene
-                        .mutate_active_viewport_camera(|c| c.roll_by(ang));
-                } else {
-                    self.tabs[i].scene.camera.borrow_mut().roll_by(ang);
-                }
-                self.tabs[i].scene.camera_generation += 1;
-                Task::none()
-            }
-
-            Message::ViewCubeNudge(dir) => {
-                use crate::scene::NudgeDir;
-                let (horizontal, positive) = match dir {
-                    NudgeDir::Up => (false, false),
-                    NudgeDir::Down => (false, true),
-                    NudgeDir::Left => (true, false),
-                    NudgeDir::Right => (true, true),
-                };
-                let i = self.active_tab;
-                self.clear_navigation_hover(i);
-                self.tabs[i].scene.remember_current_view();
-                if self.tabs[i].scene.active_viewport.is_some() {
-                    self.tabs[i]
-                        .scene
-                        .mutate_active_viewport_camera(|c| c.nudge_90(horizontal, positive));
-                } else {
-                    self.tabs[i]
-                        .scene
-                        .camera
-                        .borrow_mut()
-                        .nudge_90(horizontal, positive);
-                }
-                self.tabs[i].scene.camera_generation += 1;
-                Task::none()
-            }
-
-            Message::SetViewcubeUcs(name) => {
-                let i = self.active_tab;
-                let mut changed = false;
-                if name.is_empty() || name == "WCS" {
-                    self.tabs[i].active_ucs = None;
-                    self.command_line.push_output(crate::t!("UCS: World").as_ref());
-                    changed = true;
-                } else if let Some(named) = self.tabs[i].scene.document.ucss.get(&name).cloned() {
-                    self.tabs[i].active_ucs = Some(named);
-                    self.command_line.push_output(crate::tf!("UCS: {}", name).as_ref());
-                    changed = true;
-                }
-                if changed {
-                    self.commit_active_ucs_change(i, "UCS");
-                    self.tabs[i].scene.camera_generation += 1;
-                }
-                Task::none()
-            }
-
-            Message::GripDwellTick => {
-                let i = self.active_tab;
-                // Reuse the move-time logic — `p` is the last cursor
-                // position the viewport saw, which is also what the
-                // hover state was last set with.
-                let p = self.tabs[i]
-                    .scene
-                    .selection
-                    .borrow()
-                    .last_move_pos
-                    .unwrap_or(self.cursor_pos);
-                self.update_grip_hover(i, p);
-                Task::none()
-            }
-
-            Message::HoverDwellTick => self.on_hover_dwell_tick(),
-
-            Message::InteractionIndexReady {
-                tab_id,
-                epoch,
-                source,
-                wires,
-                index,
-                build_ms,
-            } => {
-                if self.active_interaction_index == Some((tab_id, epoch, source)) {
-                    self.active_interaction_index = None;
-                }
-                let installed = self
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.id == tab_id)
-                    .is_some_and(|i| {
-                        self.tabs[i].scene.install_prepared_interaction_index(
-                            epoch, source, wires, index,
-                        )
-                    });
-                if crate::perf::enabled() {
-                    crate::perf_record!(
-                        "[perf] interaction-index-bg {:>7.1}ms installed={installed}",
-                        build_ms,
-                    );
-                }
-                while let Some((
-                    queued_tab,
-                    queued_epoch,
-                    queued_source,
-                    queued_wires,
-                    screen_height,
-                )) = self.queued_interaction_indices.pop_front()
-                {
-                    let Some(i) = self.tabs.iter().position(|tab| tab.id == queued_tab) else {
-                        continue;
-                    };
-                    let stale = self.tabs[i].scene.geometry_epoch != queued_epoch
-                        || std::sync::Arc::as_ptr(&queued_wires) as usize != queued_source;
-                    let (wires, screen_height) = if stale {
-                        (
-                            self.tabs[i].scene.hit_test_wires(),
-                            self.tabs[i].scene.selection.borrow().vp_size.1,
-                        )
-                    } else {
-                        (queued_wires, screen_height)
-                    };
-                    if let Some(task) = self.prepare_interaction_index_task(
-                        i,
-                        wires,
-                        screen_height,
-                    ) {
-                        return task;
-                    }
-                }
-                if self.active_interaction_index.is_none() && !self.tabs.is_empty() {
-                    let i = self.active_tab.min(self.tabs.len() - 1);
-                    let wires = self.tabs[i].scene.hit_test_wires();
-                    let screen_height = self.tabs[i].scene.selection.borrow().vp_size.1;
-                    self.prepare_interaction_index_task(i, wires, screen_height)
-                        .unwrap_or_else(Task::none)
-                } else {
-                    Task::none()
-                }
-            }
-
-            Message::VisibilityPick(idx) => {
-                if let Some(popup) = self.visibility_popup.take() {
-                    self.apply_visibility_state(popup.insert_handle, idx);
-                }
-                Task::none()
-            }
-
-            Message::GripMenuPick(idx) => self.on_grip_menu_pick(idx),
-
-            // ── Snap / mode toggles ───────────────────────────────────────
-            Message::ToggleSnapEnabled => {
-                self.snapper.toggle_global();
-                self.sync_vport_display(self.active_tab);
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-            Message::ToggleGridSnap => {
-                self.snapper.toggle_grid_snap();
-                self.sync_vport_display(self.active_tab);
-                Task::none()
-            }
-            Message::ToggleIsometricDrafting => {
-                self.isometric_drafting = !self.isometric_drafting;
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-            Message::SetIsoPlane(plane) => {
-                self.isometric_drafting = true;
-                self.iso_plane = plane;
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-            Message::CycleIsoPlane => {
-                if self.isometric_drafting {
-                    self.iso_plane = self.iso_plane.next();
-                } else {
-                    self.isometric_drafting = true;
-                }
-                self.command_line.push_output(crate::tf!(
-                    "Isometric plane: {}.",
-                    self.iso_plane.label()
-                ).as_ref());
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-            Message::ResetDraftingRotation => {
-                self.snap_angle_deg = 0.0;
-                let i = self.active_tab;
-                if self.tabs[i].active_ucs.is_some() {
-                    self.tabs[i].active_ucs = None;
-                    self.commit_active_ucs_change(i, "UCS");
-                    self.tabs[i].scene.camera_generation += 1;
-                }
-                self.command_line
-                    .push_output(crate::t!("Drafting rotation reset to World at 0°.").as_ref());
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-            Message::ToggleGrid => {
-                self.show_grid ^= true;
-                self.sync_vport_display(self.active_tab);
-                Task::none()
-            }
-            Message::ToggleOrtho => {
-                self.ortho_mode ^= true;
-                if self.ortho_mode {
-                    self.polar_mode = false;
-                }
-                // If the user manually toggles ortho during a command that
-                // suppressed it (e.g. RECTANG), the toggle is permanent —
-                // don't restore the pre-command state when the command ends.
-                self.rect_suppressed_ortho = false;
-                Task::none()
-            }
-            Message::ToggleLineweightDisplay => {
-                let i = self.active_tab;
-                if i < self.tabs.len() {
-                    let h = &mut self.tabs[i].scene.document.header;
-                    h.lineweight_display = !h.lineweight_display;
-                    // No retessellate — the wire shader reads the flag from uniforms.
-                    self.tabs[i].dirty = true;
-                }
-                Task::none()
-            }
-            Message::CycleCoordsMode => {
-                // $COORDS 0 (static) → 1 (live absolute) → 2 (polar) → 0.
-                let i = self.active_tab;
-                if i < self.tabs.len() {
-                    let mode = {
-                        let h = &mut self.tabs[i].scene.document.header;
-                        h.coords_mode = (h.coords_mode + 1).rem_euclid(3);
-                        h.coords_mode
-                    };
-                    self.tabs[i].dirty = true;
-                    let label = match mode {
-                        0 => "static",
-                        2 => "polar",
-                        _ => "live",
-                    };
-                    self.command_line
-                        .push_output(crate::tf!("COORDS = {mode} ({label})").as_ref());
-                }
-                Task::none()
-            }
-            Message::TogglePolar => {
-                self.polar_mode ^= true;
-                if self.polar_mode {
-                    self.ortho_mode = false;
-                }
-                Task::none()
-            }
-            Message::ToggleDynInput => {
-                self.dyn_input ^= true;
-                Task::none()
-            }
-            Message::ToggleViewCube => {
-                self.show_viewcube ^= true;
-                self.ribbon.set_viewcube(self.show_viewcube);
-                Task::none()
-            }
-            Message::ToggleProperties => {
-                self.show_properties ^= true;
-                self.ribbon.set_properties(self.show_properties);
-                Task::none()
-            }
-            Message::ToggleFileTabs => {
-                self.show_file_tabs ^= true;
-                self.ribbon.set_file_tabs(self.show_file_tabs);
-                Task::none()
-            }
-            Message::ToggleLayoutTabs => {
-                self.show_layout_tabs ^= true;
-                self.ribbon.set_layout_tabs(self.show_layout_tabs);
-                Task::none()
-            }
-            Message::ToggleOTrack => {
-                self.snapper.otrack_enabled ^= true;
-                if !self.snapper.otrack_enabled {
-                    self.snapper.clear_tracking();
-                    self.otrack_active = None;
-                    self.otrack_kind = None;
-                }
-                Task::none()
-            }
-            Message::SetPolarAngle(deg) => {
-                self.polar_increment_deg = deg;
-                self.polar_mode = true;
-                self.ortho_mode = false;
-                self.polar_popup_open = false;
-                Task::none()
-            }
-            Message::TogglePolarPopup => {
-                // MenuBar owns its open state. Reset only the transient field
-                // whenever the caret starts a fresh interaction.
-                self.polar_custom_input.clear();
-                Task::none()
-            }
-            Message::ClosePolarPopup => {
-                self.polar_popup_open = false;
-                Task::none()
-            }
-            Message::PolarCustomInput(s) => {
-                self.polar_custom_input = s;
-                Task::none()
-            }
-            Message::SubmitPolarCustom => {
-                // Accept any positive angle up to a full turn; ignore garbage.
-                if let Ok(v) = self.polar_custom_input.trim().parse::<f32>() {
-                    if v > 0.0 && v <= 360.0 {
-                        self.polar_increment_deg = v;
-                        self.polar_mode = true;
-                        self.ortho_mode = false;
-                    }
-                }
-                self.polar_custom_input.clear();
-                self.polar_popup_open = false;
-                Task::none()
-            }
-            Message::SetAnnotationScale(scale) => {
-                self.scale_popup_open = false;
-                let auto_scale = self.annotation_auto_scale;
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    let previous = tab.scene.displayed_annotation_scale_handle();
-                    if let Some(handle) = tab.scene.set_annotation_scale_named(&scale) {
-                        if auto_scale > 0 {
-                            tab.scene.add_annotation_scale_to_objects(
-                                handle,
-                                previous,
-                                auto_scale as u8,
-                            );
-                        }
-                        tab.dirty = true;
-                    }
-                }
-                Task::none()
-            }
-            Message::SetViewportScale(scale) => {
-                self.scale_popup_open = false;
-                let auto_scale = self.annotation_auto_scale;
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    let previous = tab.scene.displayed_annotation_scale_handle();
-                    if let Some(handle) = tab.scene.set_viewport_scale_named(&scale) {
-                        if auto_scale > 0 {
-                            tab.scene.add_annotation_scale_to_objects(
-                                handle,
-                                previous,
-                                auto_scale as u8,
-                            );
-                        }
-                        tab.dirty = true;
-                    }
-                }
-                Task::none()
-            }
-            Message::ToggleAnnotationVisibility => {
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    let value = !tab.scene.annotation_all_visible();
-                    tab.scene.set_annotation_all_visible(value);
-                    tab.dirty = true;
-                }
-                Task::none()
-            }
-            Message::ToggleAnnotationAutoAdd => {
-                self.annotation_auto_scale = match self.annotation_auto_scale {
-                    0 => 4,
-                    value => -value,
-                };
-                Task::none()
-            }
-            Message::SyncViewportAnnotationScale => {
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    if tab.scene.sync_viewport_annotation_scale() {
-                        tab.dirty = true;
-                    }
-                }
-                Task::none()
-            }
-            Message::ToggleScalePopup => {
-                self.scale_popup_open ^= true;
-                Task::none()
-            }
-            Message::CloseScalePopup => {
-                self.scale_popup_open = false;
-                Task::none()
-            }
-            Message::ScaleManagerOpen => {
-                let i = self.active_tab;
-                self.scale_popup_open = false;
-                // Snapshot so New / Copy / Delete / edits revert if closed
-                // without Apply.
-                self.scale_stage_begin();
-                // Fallback scales are virtual (no real objects), so they can't
-                // be edited or renamed. Materialise the standard set into real
-                // staged objects so the manager behaves like a drawing with its
-                // own list; the stage reverts them on close unless applied.
-                if self.tabs[i].scene.ensure_real_scale_list() {
-                    self.scale_stage_materialized();
-                }
-                self.scale_rename = None;
-                let cur = self.tabs[i]
-                    .scene
-                    .document
-                    .header
-                    .current_annotation_scale
-                    .clone();
-                // Select the current scale, or the first one if it isn't listed.
-                if self.tabs[i].scene.scale_paper_drawing(&cur).is_some() {
-                    self.load_scale_editor(&cur);
-                } else if let Some((first, _, _)) =
-                    self.tabs[i].scene.scale_list().into_iter().next()
-                {
-                    self.load_scale_editor(&first);
-                }
-                self.active_modal = Some(crate::app::ModalKind::ScaleManager);
-                Task::none()
-            }
-            Message::AnnoObjectScaleOpen => {
-                // The dialog edits a single object's per-scale memberships.
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                if handles.len() == 1 {
-                    let ok = self.tabs[i]
-                        .scene
-                        .document
-                        .get_entity(handles[0])
-                        .is_some_and(crate::scene::annotative::supports_annotation_context);
-                    if ok {
-                        self.anno_object_scale_target = Some(handles[0]);
-                        self.active_modal = Some(crate::app::ModalKind::AnnoObjectScale);
-                    } else {
-                        self.command_line
-                            .push_info(crate::t!("The selected object does not support annotation scales.").as_ref());
-                    }
-                } else {
-                    self.command_line
-                        .push_info(crate::t!("Select one object first, then run OBJECTSCALE.").as_ref());
-                }
-                Task::none()
-            }
-            Message::AnnoObjectScaleToggle(name) => {
-                let i = self.active_tab;
-                if let Some(entity) = self.anno_object_scale_target {
-                    if let Some(sh) = self.tabs[i].scene.scale_handle_ensuring(&name) {
-                        self.push_undo_snapshot(i, "OBJECTSCALE");
-                        let doc = &mut self.tabs[i].scene.document;
-                        let is_member = crate::scene::annotative::object_scale_memberships(doc, entity)
-                            .iter()
-                            .any(|(_, h)| *h == sh);
-                        if is_member {
-                            crate::scene::annotative::remove_annotation_context_for_scale(
-                                doc, entity, sh,
-                            );
-                        } else {
-                            crate::scene::annotative::create_annotation_context(doc, entity, sh);
-                        }
-                        self.tabs[i].dirty = true;
-                        self.invalidate_property_targets(i, &[entity]);
-                        self.refresh_properties();
-                    }
-                }
-                Task::none()
-            }
-            Message::ScaleManagerSelect(name) => {
-                // Stage the current editor edits before switching so they aren't
-                // lost, then load the newly-selected scale.
-                self.scale_rename = None;
-                self.scale_apply_current();
-                self.load_scale_editor(&name);
-                Task::none()
-            }
-            Message::ScaleManagerPaperBuf(s) => {
-                self.scale_manager_paper_buf = s;
-                Task::none()
-            }
-            Message::ScaleManagerDrawingBuf(s) => {
-                self.scale_manager_drawing_buf = s;
-                Task::none()
-            }
-            Message::ScaleManagerNew => {
-                // Add a new scale to the list immediately (staged) and select it,
-                // like the style managers' New. The user edits its name / ratio;
-                // it's kept only if Apply is pressed before the window closes.
-                self.scale_apply_current();
-                let i = self.active_tab;
-                let name = self.unique_scale_name("New Scale");
-                if self.tabs[i].scene.add_scale(&name, 1.0, 1.0) {
-                    self.load_scale_editor(&name);
-                    self.scale_stage_mark();
-                }
-                Task::none()
-            }
-            Message::ScaleManagerCopy => {
-                // Duplicate the selected scale under a unique name (staged).
-                self.scale_apply_current();
-                let i = self.active_tab;
-                let sel = self.scale_manager_selected.clone();
-                if !sel.is_empty() {
-                    let (paper, drawing) =
-                        self.tabs[i].scene.scale_paper_drawing(&sel).unwrap_or((1.0, 1.0));
-                    let name = self.unique_scale_name(&sel);
-                    if self.tabs[i].scene.add_scale(&name, paper, drawing) {
-                        self.load_scale_editor(&name);
-                        self.scale_stage_mark();
-                    }
-                }
-                Task::none()
-            }
-            Message::ScaleRenameStart(name) => {
-                // Stage current editor edits, then rename this row inline.
-                self.scale_apply_current();
-                self.scale_rename_buf = name.clone();
-                self.scale_rename = Some(name);
-                iced::widget::operation::focus(crate::ui::style::scale_manager::rename_input_id())
-            }
-            Message::ScaleRenameEdit(s) => {
-                self.scale_rename_buf = s;
-                Task::none()
-            }
-            Message::ScaleRenameCommit => {
-                let i = self.active_tab;
-                if let Some(old) = self.scale_rename.take() {
-                    let new = self.scale_rename_buf.trim().to_string();
-                    if !new.is_empty() && !new.eq_ignore_ascii_case(&old) {
-                        let (paper, drawing) =
-                            self.tabs[i].scene.scale_paper_drawing(&old).unwrap_or((1.0, 1.0));
-                        // Only fall back to add_scale for a built-in fallback (no
-                        // real object); never for a real scale whose rename was
-                        // rejected (name collision) — that would duplicate it.
-                        let ok = self.tabs[i].scene.edit_scale(&old, &new, paper, drawing)
-                            || (self.tabs[i].scene.scale_paper_drawing(&old).is_none()
-                                && self.tabs[i].scene.add_scale(&new, paper, drawing));
-                        if ok {
-                            if self.tabs[i]
-                                .scene
-                                .document
-                                .header
-                                .current_annotation_scale
-                                .eq_ignore_ascii_case(&old)
-                            {
-                                self.tabs[i].scene.document.header.current_annotation_scale =
-                                    new.clone();
-                            }
-                            if self.scale_manager_selected.eq_ignore_ascii_case(&old) {
-                                self.load_scale_editor(&new);
-                            }
-                            self.scale_stage_mark();
-                        }
-                    }
-                }
-                Task::none()
-            }
-            Message::ScaleManagerApply => {
-                // Fold the editor into the selected scale, then commit the staged
-                // transaction (this edit plus any New / Copy / Delete since open)
-                // as one undo entry.
-                self.scale_apply_current();
-                self.scale_stage_commit();
-                Task::none()
-            }
-            Message::ScaleManagerDelete => {
-                // Staged: reverted on close unless a later Apply commits it.
-                let i = self.active_tab;
-                let sel = self.scale_manager_selected.clone();
-                let cur = self.tabs[i]
-                    .scene
-                    .document
-                    .header
-                    .current_annotation_scale
-                    .clone();
-                if !sel.is_empty() && !sel.eq_ignore_ascii_case(&cur) {
-                    if self.tabs[i].scene.remove_scale(&sel) {
-                        self.scale_manager_selected.clear();
-                        self.scale_manager_paper_buf.clear();
-                        self.scale_manager_drawing_buf.clear();
-                        self.scale_stage_mark();
-                    }
-                }
-                Task::none()
-            }
-            Message::ScaleManagerSetCurrent => {
-                // Set Current takes effect immediately, exactly like the scale
-                // pill — it isn't part of the staged list transaction, so it is
-                // never rolled back when the manager closes.
-                let i = self.active_tab;
-                let sel = self.scale_manager_selected.clone();
-                let previous = self.tabs[i].scene.displayed_annotation_scale_handle();
-                if let Some(scale) = self.tabs[i].scene.set_annotation_scale_named(&sel) {
-                    if self.annotation_auto_scale > 0 {
-                        self.tabs[i].scene.add_annotation_scale_to_objects(
-                            scale,
-                            previous,
-                            self.annotation_auto_scale as u8,
-                        );
-                    }
-                    self.tabs[i].dirty = true;
-                }
-                Task::none()
-            }
-            Message::ToggleLayoutList => {
-                if self.tabs[self.active_tab].is_start {
-                    self.layout_list_open = false;
-                    return Task::none();
-                }
-                self.layout_list_open ^= true;
-                Task::none()
-            }
-            Message::CloseLayoutList => {
-                self.layout_list_open = false;
-                Task::none()
-            }
-            Message::ToggleStatusBarMenu => {
-                self.statusbar_menu_open ^= true;
-                Task::none()
-            }
-            Message::CloseStatusBarMenu => {
-                self.statusbar_menu_open = false;
-                Task::none()
-            }
-            Message::ToggleStatusPill(pill) => {
-                // Keep the menu open so several pills can be toggled in a row.
-                self.statusbar_config.toggle(pill);
-                self.save_config();
-                Task::none()
-            }
-            Message::ToggleCleanScreen => {
-                self.clean_screen ^= true;
-                Task::none()
-            }
-            Message::ToggleTransparencyDisplay => {
-                let i = self.active_tab;
-                if i < self.tabs.len() {
-                    // No retessellate — the wire shader reads the flag from uniforms.
-                    self.tabs[i].scene.transparency_display ^= true;
-                }
-                Task::none()
-            }
-            Message::ToggleQuickProperties => {
-                self.quick_properties ^= true;
-                if self.quick_properties {
-                    self.quick_properties_anchor =
-                        self.tabs[self.active_tab].last_cursor_screen;
-                }
-                self.save_config();
-                Task::none()
-            }
-            Message::ToggleSelectionCycling => {
-                self.selection_cycling ^= true;
-                self.cycle_candidates = None;
-                self.tabs[self.active_tab].scene.set_hover_highlight(None);
-                Task::none()
-            }
-            Message::CycleSelect(handle) => {
-                // Add the picked object to the current selection (accumulate).
-                let quick_properties_anchor = self
-                    .cycle_candidates
-                    .as_ref()
-                    .map(|(point, _)| *point);
-                self.cycle_candidates = None;
-                let i = self.active_tab;
-                self.tabs[i].scene.set_hover_highlight(None);
-                self.tabs[i].scene.select_entity(handle, false);
-                self.tabs[i].scene.expand_selection_for_groups(&[handle]);
-                self.refresh_properties();
-                if let Some(point) = quick_properties_anchor {
-                    self.quick_properties_anchor = point;
-                }
-                Task::none()
-            }
-            Message::CycleHover(handle) => {
-                let i = self.active_tab;
-                self.tabs[i].scene.set_hover_highlight(handle);
-                Task::none()
-            }
-            Message::CycleHoverExit(handle) => {
-                // Only clear if another row hasn't already taken the highlight;
-                // enter/exit can fire out of order when moving between rows.
-                let i = self.active_tab;
-                if self.tabs[i].scene.hover_highlight == Some(handle) {
-                    self.tabs[i].scene.set_hover_highlight(None);
-                }
-                Task::none()
-            }
-            Message::CycleCancel => {
-                self.cycle_candidates = None;
-                self.tabs[self.active_tab].scene.set_hover_highlight(None);
-                Task::none()
-            }
-            Message::ToggleSelectionFilterPopup => {
-                self.selection_filter_popup_open ^= true;
-                Task::none()
-            }
-            Message::CloseSelectionFilterPopup => {
-                self.selection_filter_popup_open = false;
-                Task::none()
-            }
-            Message::ToggleSelectionFilterType(name) => {
-                let f = &mut self.tabs[self.active_tab].scene.selection_filter;
-                if !f.remove(&name) {
-                    f.insert(name);
-                }
-                Task::none()
-            }
-            Message::SelectionFilterSelectAll => {
-                self.tabs[self.active_tab].scene.selection_filter.clear();
-                Task::none()
-            }
-            Message::SelectionFilterClearAll => {
-                let i = self.active_tab;
-                let types = self.tabs[i].scene.entity_type_names_in_layout();
-                let f = &mut self.tabs[i].scene.selection_filter;
-                for t in types {
-                    f.insert(t.to_string());
-                }
-                Task::none()
-            }
-            Message::ToggleUnitsPopup => {
-                self.units_popup_open ^= true;
-                Task::none()
-            }
-            Message::CloseUnitsPopup => {
-                self.units_popup_open = false;
-                Task::none()
-            }
-            Message::OpenDrawingUnits => {
-                self.units_popup_open = false;
-                let header = &self.tabs[self.active_tab].scene.document.header;
-                self.drawing_units = Some(crate::ui::window::drawing_units::State {
-                    linear_format: header.linear_unit_format,
-                    linear_precision: header.linear_unit_precision,
-                    angular_format: header.angular_unit_format,
-                    angular_precision: header.angular_unit_precision,
-                    clockwise: header.angle_direction != 0,
-                    base_angle: format!("{:.6}", header.angle_base.to_degrees())
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_string(),
-                    insertion_units: header.insertion_units,
-                });
-                self.active_modal = Some(crate::app::ModalKind::DrawingUnits);
-                Task::none()
-            }
-            Message::DrawingUnitsField(field) => {
-                use crate::ui::window::drawing_units::Field;
-                let Some(state) = self.drawing_units.as_mut() else {
-                    return Task::none();
-                };
-                match field {
-                    Field::LinearFormat(v) => state.linear_format = v,
-                    Field::LinearPrecision(v) => state.linear_precision = v,
-                    Field::AngularFormat(v) => state.angular_format = v,
-                    Field::AngularPrecision(v) => state.angular_precision = v,
-                    Field::Clockwise(v) => state.clockwise = v,
-                    // Kept as typed so a lone "-" or a trailing "." survives
-                    // until the number it is becoming is finished.
-                    Field::BaseAngle(v) => state.base_angle = v,
-                    Field::InsertionUnits(v) => state.insertion_units = v,
-                }
-                Task::none()
-            }
-            Message::DrawingUnitsApply => {
-                let Some(state) = self.drawing_units.take() else {
-                    self.active_modal = None;
-                    return Task::none();
-                };
-                self.active_modal = None;
-                let i = self.active_tab;
-                self.push_undo_snapshot(i, "UNITS");
-                let header = &mut self.tabs[i].scene.document.header;
-                header.linear_unit_format = state.linear_format;
-                header.linear_unit_precision = state.linear_precision;
-                header.angular_unit_format = state.angular_format;
-                header.angular_unit_precision = state.angular_precision;
-                header.angle_direction = i16::from(state.clockwise);
-                // A base angle that will not parse is a half-finished edit, not
-                // an instruction to move zero — leave the drawing's own value.
-                if let Ok(degrees) = state.base_angle.trim().parse::<f64>() {
-                    header.angle_base = degrees.to_radians();
-                }
-                header.insertion_units = state.insertion_units;
-                self.tabs[i].dirty = true;
-                self.tabs[i].scene.bump_geometry();
-                self.refresh_properties();
-                Task::none()
-            }
-            Message::SetLinearFormat(code) => {
-                self.units_popup_open = false;
-                let i = self.active_tab;
-                if self.tabs[i].scene.document.header.linear_unit_format == code {
-                    return Task::none();
-                }
-                // Every displayed length is written through this, so the whole
-                // drawing re-reads at once — no geometry moves, only the way it
-                // is written down.
-                self.push_undo_snapshot(i, "LUNITS");
-                self.tabs[i].scene.document.header.linear_unit_format = code;
-                self.tabs[i].dirty = true;
-                self.tabs[i].scene.bump_geometry();
-                self.refresh_properties();
-                let label = crate::modules::draw::units::linear_format_label(code);
-                self.command_line
-                    .push_output(crate::tf!("Length format is now {label}.").as_ref());
-                Task::none()
-            }
-            Message::SetDrawingUnits(code) => {
-                self.units_popup_open = false;
-                let i = self.active_tab;
-                let current = self.tabs[i].scene.document.header.insertion_units;
-                if current == code {
-                    return Task::none();
-                }
-                // Relabelling only: the geometry keeps every number it had, and
-                // now says they count something else. Say so, because picking a
-                // unit and seeing the drawing sit still otherwise reads as the
-                // menu having done nothing. (#668)
-                self.push_undo_snapshot(i, "UNITS");
-                self.tabs[i].scene.document.header.insertion_units = code;
-                self.tabs[i].dirty = true;
-                let label = crate::modules::draw::units::label(code);
-                self.command_line.push_output(
-                    crate::tf!(
-                        "Drawing unit is now {label}. Geometry unchanged — use DWGUNITS to convert it."
-                    )
-                    .as_ref(),
-                );
-                Task::none()
-            }
-            Message::ToggleIsolatePopup => {
-                self.isolate_popup_open ^= true;
-                Task::none()
-            }
-            Message::CloseIsolatePopup => {
-                self.isolate_popup_open = false;
-                Task::none()
-            }
-            Message::ToggleSnap(t) => {
-                self.snapper.toggle(t);
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-            Message::ToggleSnapPopup => {
-                if self.active_modal == Some(super::ModalKind::DraftingSettings) {
-                    self.close_active_modal();
-                    self.snap_popup_open = false;
-                } else {
-                    self.active_modal = Some(super::ModalKind::DraftingSettings);
-                    self.snap_popup_open = true;
-                }
-                Task::none()
-            }
-            Message::CloseSnapPopup => {
-                self.snap_popup_open = false;
-                if self.active_modal == Some(super::ModalKind::DraftingSettings) {
-                    self.close_active_modal();
-                }
-                Task::none()
-            }
-            Message::SnapSelectAll => {
-                self.snapper.enable_all();
-                Task::none()
-            }
-            Message::SnapClearAll => {
-                self.snapper.disable_all();
-                Task::none()
-            }
-
-            // ── Ribbon dropdowns ──────────────────────────────────────────
-            Message::ToggleRibbonDropdown(id) => {
-                if self.tabs[self.active_tab].is_start {
-                    self.ribbon.close_dropdown();
-                } else {
-                    self.ribbon.toggle_dropdown(&id);
-                }
-                Task::none()
-            }
-            Message::ToggleRibbonPanel(id) => {
-                if self.tabs[self.active_tab].is_start {
-                    self.ribbon.close_dropdown();
-                } else {
-                    self.ribbon.toggle_collapsed_panel(&id);
-                }
-                Task::none()
-            }
-            Message::CloseRibbonDropdown => {
-                self.ribbon.close_dropdown();
-                Task::none()
-            }
-            Message::DropdownSelectItem { dropdown_id, cmd } => {
-                if self.tabs[self.active_tab].is_start {
-                    self.ribbon.close_dropdown();
-                    return Task::none();
-                }
-                self.ribbon.select_dropdown_item(dropdown_id, cmd);
-                self.ribbon.activate_tool(cmd);
-                self.dispatch_command(cmd)
-            }
-
-            Message::DeleteSelected => {
-                // In the MText preview, Delete removes text at the caret.
-                if self.mtext_editor.as_ref().is_some_and(|e| e.show_preview) {
-                    self.mtext_delete();
-                    return Task::none();
-                }
-                let i = self.active_tab;
-                self.tabs[i].scene.selection.borrow_mut().context_menu = None;
-                let handles: Vec<_> = self.tabs[i].scene.selected.iter().cloned().collect();
-                if !handles.is_empty() {
-                    // Erase is delta-safe unless a target is in a group (group
-                    // cleanup rewrites document.objects).
-                    let delta_safe = self.delta_erase_safe(i, &handles);
-                    let pending = self.begin_undo(i, "ERASE", handles.len(), delta_safe);
-                    // Stash the erased entities so OOPS can restore them.
-                    self.oops_cache = handles
-                        .iter()
-                        .filter_map(|h| self.tabs[i].scene.document.get_entity_arc(*h))
-                        .collect();
-                    self.tabs[i].scene.erase_entities(&handles);
-                    self.tabs[i].dirty = true;
-                    self.refresh_properties();
-                    if let Some(pd) = pending {
-                        self.commit_undo_delta(i, pd);
-                    }
-                }
-                Task::none()
-            }
-
-            Message::SetModifiers { shift, ctrl } => {
-                let ctrl_changed = self.ctrl_down != ctrl;
-                self.shift_down = shift;
-                self.ctrl_down = ctrl;
-                // Releasing Shift drops the hard axis lock immediately (#312)
-                // — without this a lock could linger until the next move.
-                if !shift {
-                    self.axis_lock_dir = None;
-                }
-                // A live command may key its preview off Ctrl (arc-direction
-                // flip). Rebuild it at the current cursor so the flip shows
-                // without waiting for the next mouse move.
-                let i = self.active_tab;
-                if ctrl_changed && self.tabs[i].active_cmd.is_some() {
-                    let p = self.tabs[i].last_cursor_screen;
-                    return Task::done(Message::ViewportMove(p));
-                }
-                Task::none()
-            }
-
-            // ── In-place MText editor ───────────────────────────────────
-            Message::MTextEdit(action) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.content.perform(action);
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextFmt(kind) => {
-                self.mtext_apply_fmt(kind);
-                Task::none()
-            }
-            Message::MTextHeight(s) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.height = s;
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextRectWidth(width) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.rect_width = width.max(1e-6);
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextColorChanged(color) => {
-                self.mtext_apply_color(color);
-                Task::none()
-            }
-            Message::MTextColorPickerToggle => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.color_picker_open = !ed.color_picker_open;
-                }
-                Task::none()
-            }
-            Message::MTextStyle(s) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.style = s;
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextFont(f) => {
-                self.mtext_apply_font(&f);
-                Task::none()
-            }
-            Message::MTextOblique(s) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.oblique = s;
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextWidth(s) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.width = s;
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextCharSpace(s) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.char_space = s;
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextJustify(ap) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.attachment = ap;
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextAlign(a) => {
-                self.mtext_apply_align(a);
-                Task::none()
-            }
-            Message::MTextLineSpacing(f) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.line_spacing = f;
-                }
-                self.rebuild_mtext_preview();
-                Task::none()
-            }
-            Message::MTextShowPreview(on) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.show_preview = on;
-                }
-                self.rebuild_mtext_preview();
-                // Focus the text area when switching to Edit so the caret
-                // shows and typing/clicking edits immediately.
-                if on {
-                    Task::none()
-                } else {
-                    iced::widget::operation::focus(iced::widget::Id::new(
-                        super::view::MTEXT_TEXT_ID,
-                    ))
-                }
-            }
-            Message::MTextSelStart(off) => {
-                // Count quick same-spot clicks: 1 = place caret, 2 = select the
-                // word, 3 = select all.
-                let now = Instant::now();
-                let count = match self.mtext_click_time {
-                    Some(t)
-                        if now.duration_since(t).as_millis() < 400
-                            && off.abs_diff(self.mtext_click_off) <= 1 =>
-                    {
-                        (self.mtext_click_count + 1).min(3)
-                    }
-                    _ => 1,
-                };
-                self.mtext_click_time = Some(now);
-                self.mtext_click_off = off;
-                self.mtext_click_count = count;
-                match count {
-                    2 => self.mtext_select_word(off),
-                    3 => self.mtext_select_all(),
-                    _ => {
-                        if let Some(ed) = self.mtext_editor.as_mut() {
-                            ed.sel_anchor = off;
-                            ed.sel = Some((off, off));
-                            ed.caret = off;
-                            ed.caret_blink_on = true;
-                        }
-                    }
-                }
-                self.unfocus_widgets()
-            }
-            Message::MTextSelTo(off) => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    let a = ed.sel_anchor;
-                    ed.sel = Some((a.min(off), a.max(off)));
-                    ed.caret = off;
-                    ed.caret_blink_on = true;
-                }
-                Task::none()
-            }
-            Message::MTextCaretMove(d) => {
-                if self.tabs[self.active_tab]
-                    .properties
-                    .hatch_pattern_picker_open
-                {
-                    return self.update(Message::PropHatchPatternNavigate(d as i8));
-                }
-                self.mtext_caret_move(d, false);
-                Task::none()
-            }
-            Message::MTextCaretBlink => {
-                if let Some(ed) = self.mtext_editor.as_mut() {
-                    ed.caret_blink_on = !ed.caret_blink_on;
-                }
-                Task::none()
-            }
-            Message::MTextOk => {
-                let committed = self.mtext_commit();
-                self.post_editor_closed(committed)
-            }
-            Message::MTextApply => {
-                self.mtext_apply();
-                Task::none()
-            }
-            Message::MTextCancel => {
-                self.mtext_cancel();
-                self.post_editor_closed(false)
-            }
-
-            Message::TextInlineInput(s) => {
-                if let Some(ed) = self.text_inline.as_mut() {
-                    ed.value = s;
-                }
-                Task::none()
-            }
-
-            // Ctrl+V. The MText editor and (on the web) the TEXT editor read the
-            // system clipboard asynchronously — the only paste path that works
-            // in the browser, where the synchronous clipboard the iced
-            // text_input expects is empty. With no editor open, drawing objects
-            // take priority and system text is used when that clipboard is empty.
-            Message::PasteShortcut => self.on_paste_shortcut(),
-
-            Message::SystemClipboardPaste(result) => {
-                use super::SystemClipboardText as Text;
-
-                match result {
-                    Text::Text(text) => {
-                        let flat = text.replace(['\r', '\n'], " ").to_uppercase();
-                        self.command_line.input.push_str(&flat);
-                        self.command_line.autocomplete_cursor = None;
-                        self.command_line.cancel_history_navigation();
-                        self.focus_cmd_input()
-                    }
-                    Text::EmptyOrUnsupported => {
-                        self.command_line.push_error(
-                            crate::tr!("clipboard", "no-supported-content").as_ref(),
-                        );
-                        Task::none()
-                    }
-                    Text::Unavailable => {
-                        self.command_line
-                            .push_error(crate::tr!("clipboard", "unavailable").as_ref());
-                        Task::none()
-                    }
-                    Text::Occupied => {
-                        self.command_line
-                            .push_error(crate::tr!("clipboard", "occupied").as_ref());
-                        Task::none()
-                    }
-                    Text::ConversionFailed => {
-                        self.command_line
-                            .push_error(crate::tr!("clipboard", "conversion-failed").as_ref());
-                        Task::none()
-                    }
-                }
-            }
-
-            Message::SelectAllShortcut => {
-                let i = self.active_tab;
-                if self.mtext_editor.as_ref().is_some_and(|e| e.show_preview) {
-                    // Ctrl+A in the MText editor selects all of its text.
-                    self.mtext_select_all();
-                    Task::none()
-                } else if self.active_modal == Some(super::ModalKind::Layers) {
-                    // Select every row in the Layer Manager (#236).
-                    let n = self.tabs[i].layers.layers.len();
-                    self.tabs[i].layers.selected_multi = (0..n).collect();
-                    self.tabs[i].layers.selected = (n > 0).then_some(0);
-                    Task::none()
-                } else {
-                    self.dispatch_command("SELECTALL")
-                }
-            }
-            Message::FindReplaceOpen => self.open_find_replace(),
-            Message::FindReplaceSearchChanged(value) => {
-                self.find_replace_search_changed(value);
-                Task::none()
-            }
-            Message::FindReplaceReplacementChanged(value) => {
-                self.find_replace_replacement_changed(value);
-                Task::none()
-            }
-            Message::FindReplaceNext => {
-                self.find_replace_next();
-                Task::none()
-            }
-            Message::FindReplaceOne => {
-                self.find_replace_one();
-                Task::none()
-            }
-            Message::FindReplaceAll => {
-                self.find_replace_all();
-                Task::none()
-            }
-            Message::MTextPasteClip(text) => {
-                if let Some(text) = text.filter(|t| !t.is_empty()) {
-                    // CR/LF arrive as line breaks; MText keeps "\n", drop "\r".
-                    self.mtext_type(&text.replace('\r', ""));
-                    self.rebuild_mtext_preview();
-                }
-                Task::none()
-            }
-            Message::TextInlinePasteClip(text) => {
-                if let Some(text) = text.filter(|t| !t.is_empty()) {
-                    // Single-line field: collapse newlines, append at the end.
-                    let flat = text.replace(['\r', '\n'], " ");
-                    if let Some(ed) = self.text_inline.as_mut() {
-                        ed.value.push_str(&flat);
-                    }
-                }
-                Task::none()
-            }
-            Message::TextInlineOk => {
-                let committed = self.text_inline_commit();
-                self.post_editor_closed(committed)
-            }
-
-            Message::DrawOrderSubmenuToggle => {
-                let i = self.active_tab;
-                let mut sel = self.tabs[i].scene.selection.borrow_mut();
-                sel.draworder_submenu = !sel.draworder_submenu;
-                Task::none()
-            }
-
-            Message::DrawOrderPickRef(above) => {
-                let i = self.active_tab;
-                self.tabs[i].scene.selection.borrow_mut().context_menu = None;
-                let to_move: Vec<_> = self.tabs[i].scene.selected.iter().cloned().collect();
-                if to_move.is_empty() {
-                    self.command_line
-                        .push_error(crate::t!("DRAWORDER: select entities first.").as_ref());
-                } else {
-                    use crate::command::CadCommand;
-                    let cmd = super::commands::DrawOrderRefCommand::new(to_move, above);
-                    self.command_line.push_info(&cmd.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(cmd));
-                }
-                Task::none()
-            }
-
-            Message::SelectSimilar => {
-                let i = self.active_tab;
-                self.tabs[i].scene.selection.borrow_mut().context_menu = None;
-                let added = self.tabs[i].scene.select_similar();
-                self.command_line
-                    .push_output(crate::tf!("Select Similar: {} added.", added).as_ref());
-                self.refresh_properties();
-                Task::none()
-            }
-
-            Message::InvertSelection => {
-                let i = self.active_tab;
-                self.tabs[i].scene.selection.borrow_mut().context_menu = None;
-                let count = self.tabs[i].scene.invert_selection();
-                self.command_line
-                    .push_output(crate::tf!("Invert Selection: {} object(s) selected.", count).as_ref());
-                self.refresh_properties();
-                Task::none()
-            }
-
-            Message::QSelectOpen => self.on_qselect_open(),
-
-            Message::QSelectClose => {
-                self.qselect = None;
-                self.reset_modal_geometry();
-                Task::none()
-            }
-
-            Message::QSelectSetScope(scope) => {
-                let i = self.active_tab;
-                let available_types = self.tabs[i].scene.qselect_entity_type_names(scope);
-                let type_filter = self.qselect.as_ref().and_then(|state| {
-                    state
-                        .type_filter
-                        .as_ref()
-                        .filter(|selected| available_types.iter().any(|item| item == *selected))
-                        .cloned()
-                });
-                let available_properties = self.tabs[i]
-                    .scene
-                    .qselect_properties(type_filter.as_deref(), scope);
-                let candidate_count = self.tabs[i].scene.qselect_candidate_count(scope);
-                if let Some(state) = self.qselect.as_mut() {
-                    state.scope = scope;
-                    state.available_types = available_types;
-                    state.available_properties = available_properties;
-                    state.candidate_count = candidate_count;
-                    state.type_filter = type_filter;
-                    state.property = state.property.as_ref().and_then(|selected| {
-                        state
-                            .available_properties
-                            .iter()
-                            .find(|available| available.field == selected.field)
-                            .cloned()
-                    });
-                    state.value.clear();
-                    state.error = None;
-                    if matches!(scope, crate::app::QSelectScope::CurrentSelection) {
-                        state.append = false;
-                    }
-                    if matches!(state.operator, crate::app::QSelectOp::Gt | crate::app::QSelectOp::Lt)
-                        && !state.property.as_ref().is_some_and(|property| {
-                            matches!(property.editor, crate::app::QSelectValueEditor::Number)
-                        })
-                    {
-                        state.operator = crate::app::QSelectOp::Eq;
-                    }
-                }
-                Task::none()
-            }
-
-            Message::QSelectSetType(t) => {
-                let i = self.active_tab;
-                let scope = self
-                    .qselect
-                    .as_ref()
-                    .map_or(crate::app::QSelectScope::CurrentSpace, |state| state.scope);
-                let properties = self.tabs[i]
-                    .scene
-                    .qselect_properties(t.as_deref(), scope);
-                if let Some(state) = self.qselect.as_mut() {
-                    let kept_property = state.property.as_ref().and_then(|selected| {
-                        properties
-                            .iter()
-                            .find(|available| available.field == selected.field)
-                            .cloned()
-                    });
-                    state.type_filter = t;
-                    state.available_properties = properties;
-                    state.property = kept_property;
-                    state.value.clear();
-                    state.error = None;
-                    if matches!(state.operator, crate::app::QSelectOp::Gt | crate::app::QSelectOp::Lt)
-                        && !state.property.as_ref().is_some_and(|property| {
-                            matches!(property.editor, crate::app::QSelectValueEditor::Number)
-                        })
-                    {
-                        state.operator = crate::app::QSelectOp::Eq;
-                    }
-                }
-                Task::none()
-            }
-
-            Message::QSelectSetProperty(p) => {
-                if let Some(state) = self.qselect.as_mut() {
-                    state.property = p;
-                    state.value.clear();
-                    state.error = None;
-                    if matches!(state.operator, crate::app::QSelectOp::Gt | crate::app::QSelectOp::Lt)
-                        && !state.property.as_ref().is_some_and(|property| {
-                            matches!(property.editor, crate::app::QSelectValueEditor::Number)
-                        })
-                    {
-                        state.operator = crate::app::QSelectOp::Eq;
-                    }
-                }
-                Task::none()
-            }
-
-            Message::QSelectSetOperator(op) => {
-                if let Some(state) = self.qselect.as_mut() {
-                    state.operator = op;
-                    state.error = None;
-                }
-                Task::none()
-            }
-
-            Message::QSelectSetValue(v) => {
-                if let Some(state) = self.qselect.as_mut() {
-                    state.value = v;
-                    state.error = None;
-                }
-                Task::none()
-            }
-
-            Message::QSelectSetMode(mode) => {
-                if let Some(state) = self.qselect.as_mut() {
-                    state.mode = mode;
-                    state.error = None;
-                }
-                Task::none()
-            }
-
-            Message::QSelectSetAppend(b) => {
-                if let Some(state) = self.qselect.as_mut() {
-                    if matches!(state.scope, crate::app::QSelectScope::CurrentSpace) {
-                        state.append = b;
-                    }
-                    state.error = None;
-                }
-                Task::none()
-            }
-
-            Message::QSelectApply => {
-                let validation_error = self.qselect.as_ref().and_then(|state| {
-                    let candidate_count = self.tabs[self.active_tab]
-                        .scene
-                        .qselect_candidate_count(state.scope);
-                    if candidate_count == 0 {
-                        Some(crate::t!("No objects are available in this scope.").into_owned())
-                    } else if let Some(property) = state.property.as_ref() {
-                        if matches!(state.operator, crate::app::QSelectOp::Any) {
-                            None
-                        } else if matches!(
-                            state.operator,
-                            crate::app::QSelectOp::Gt | crate::app::QSelectOp::Lt
-                        ) && !matches!(
-                            property.editor,
-                            crate::app::QSelectValueEditor::Number
-                        ) {
-                            Some(
-                                crate::t!("This operator requires a numeric property.")
-                                    .into_owned(),
-                            )
-                        } else {
-                            match &property.editor {
-                                crate::app::QSelectValueEditor::Number
-                                    if crate::entities::common::parse_f64(&state.value).is_none() =>
-                                {
-                                    Some(crate::t!("Enter a valid number.").into_owned())
-                                }
-                                crate::app::QSelectValueEditor::Choice(_)
-                                    if state.value.is_empty() =>
-                                {
-                                    Some(crate::t!("Choose a value.").into_owned())
-                                }
-                                crate::app::QSelectValueEditor::Text
-                                | crate::app::QSelectValueEditor::Number
-                                | crate::app::QSelectValueEditor::Choice(_) => None,
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                });
-                if let Some(error) = validation_error {
-                    if let Some(state) = self.qselect.as_mut() {
-                        state.error = Some(error);
-                    }
-                    return Task::none();
-                }
-                let Some(state) = self.qselect.take() else {
-                    return Task::none();
-                };
-                self.reset_modal_geometry();
-                let i = self.active_tab;
-                let matched = self.tabs[i].scene.qselect(
-                    state.scope,
-                    state.type_filter.as_deref(),
-                    state.property.as_ref().map(|p| p.field.as_str()),
-                    state.operator,
-                    &state.value,
-                    state.mode,
-                    state.append
-                        && matches!(state.scope, crate::app::QSelectScope::CurrentSpace),
-                );
-                self.command_line
-                    .push_output(crate::tf!("QSELECT: {} object(s) selected.", matched).as_ref());
-                self.refresh_properties();
-                Task::none()
-            }
-
-            // ── Properties panel messages ─────────────────────────────────
-            Message::PropSelectionGroupChanged(group) => {
-                self.tabs[self.active_tab].properties.selected_group = Some(group);
-                self.refresh_properties();
-                Task::none()
-            }
-
-            Message::RibbonLayerChanged(layer) => self.on_ribbon_layer_changed(layer),
-
-            Message::RibbonColorChanged(color) => self.on_ribbon_color_changed(color),
-            Message::RibbonColorPaletteToggle => {
-                self.ribbon.prop_color_palette_open ^= true;
-                Task::none()
-            }
-            Message::RibbonLinetypeChanged(lt) => self.on_ribbon_linetype_changed(lt),
-            Message::RibbonLineweightChanged(lw) => {
-                let i = self.active_tab;
-                self.ribbon.close_dropdown();
-                let handles = self.property_target_handles(i);
-                if handles.is_empty() {
-                    // Persist into the tab's header (CELWEIGHT). #21.
-                    self.tabs[i].scene.document.header.current_line_weight = lw.value();
-                    self.tabs[i].dirty = true;
-                    self.ribbon.active_lineweight = lw;
-                } else {
-                    self.push_undo_snapshot(i, "CHPROP");
-                    for &handle in &handles {
-                        if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
-                            crate::scene::view::dispatch::apply_line_weight(entity, lw);
-                        }
-                    }
-                    // Lineweight is baked into the cached wire geometry —
-                    // re-tessellate so the change shows immediately (issue #231
-                    // class).
-                    self.invalidate_property_targets(i, &handles);
-                    self.tabs[i].dirty = true;
-                    self.ribbon.active_lineweight = lw;
-                    self.refresh_properties();
-                }
-                Task::none()
-            }
-
-            Message::RibbonStyleChanged { key, name } => self.on_ribbon_style_changed(key, name),
-
-            Message::PropLayerChanged(layer) => {
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                if handles.is_empty() {
-                    let task = self.on_ribbon_layer_changed(layer);
-                    self.refresh_properties();
-                    return task;
-                }
-                self.push_undo_snapshot(i, "CHPROP");
-                for &handle in &handles {
-                    if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
-                        crate::scene::view::dispatch::apply_common_prop(
-                            entity, "layer", &layer,
-                        );
-                    }
-                }
-                self.invalidate_property_targets(i, &handles);
-                self.tabs[i].dirty = true;
-                self.refresh_properties();
-                Task::none()
-            }
-
-            Message::PropColorChanged(color) => {
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                if handles.is_empty() {
-                    self.tabs[i].properties.color_palette_open = false;
-                    let task = self.on_ribbon_color_changed(color);
-                    self.refresh_properties();
-                    return task;
-                }
-                self.push_undo_snapshot(i, "CHPROP");
-                for &handle in &handles {
-                    if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
-                        crate::scene::view::dispatch::apply_color(entity, color);
-                    }
-                }
-                self.invalidate_property_targets(i, &handles);
-                self.tabs[i].properties.color_picker_open = false;
-                self.tabs[i].properties.color_palette_open = false;
-                self.tabs[i].dirty = true;
-                self.refresh_properties();
-                Task::none()
-            }
-
-            Message::PropLwChanged(lw) => {
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                if handles.is_empty() {
-                    self.tabs[i].scene.document.header.current_line_weight = lw.value();
-                    self.tabs[i].dirty = true;
-                    self.ribbon.active_lineweight = lw;
-                    self.refresh_properties();
-                    return Task::none();
-                }
-                self.push_undo_snapshot(i, "CHPROP");
-                for &handle in &handles {
-                    if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
-                        crate::scene::view::dispatch::apply_line_weight(entity, lw);
-                    }
-                }
-                self.invalidate_property_targets(i, &handles);
-                self.tabs[i].dirty = true;
-                self.refresh_properties();
-                Task::none()
-            }
-
-            Message::PropLinetypeChanged(lt) => {
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                if handles.is_empty() {
-                    let task = self.on_ribbon_linetype_changed(lt);
-                    self.refresh_properties();
-                    return task;
-                }
-                self.push_undo_snapshot(i, "CHPROP");
-                for &handle in &handles {
-                    if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
-                        crate::scene::view::dispatch::apply_common_prop(
-                            entity, "linetype", &lt,
-                        );
-                    }
-                }
-                self.invalidate_property_targets(i, &handles);
-                self.tabs[i].dirty = true;
-                self.refresh_properties();
-                Task::none()
-            }
-
-            Message::PropHatchPatternChanged(name) => {
-                let panel = &mut self.tabs[self.active_tab].properties;
-                panel.hatch_pattern_picker_open = false;
-                panel.hatch_pattern_search.clear();
-                self.on_prop_hatch_pattern_changed(name)
-            }
-
-            Message::PropHatchPatternPickerToggle(current) => {
-                let panel = &mut self.tabs[self.active_tab].properties;
-                panel.hatch_pattern_picker_open = !panel.hatch_pattern_picker_open;
-                if panel.hatch_pattern_picker_open {
-                    panel.color_picker_open = false;
-                    panel.color_palette_open = false;
-                    panel.open_color_field = None;
-                    panel.edit_choice_open = false;
-                    panel.hatch_pattern_focus =
-                        crate::ui::properties::filtered_hatch_patterns("")
-                            .iter()
-                            .position(|entry| entry.name.eq_ignore_ascii_case(&current))
-                            .unwrap_or(0);
-                    return iced::widget::operation::focus(iced::widget::Id::new(
-                        "hatch-pattern-search",
-                    ));
-                } else {
-                    panel.hatch_pattern_search.clear();
-                    panel.hatch_pattern_focus = 0;
-                }
-                Task::none()
-            }
-
-            Message::PropHatchPatternSearchChanged(search) => {
-                let panel = &mut self.tabs[self.active_tab].properties;
-                panel.hatch_pattern_search = search;
-                panel.hatch_pattern_focus = 0;
-                Task::none()
-            }
-
-            Message::PropHatchPatternFocus(index) => {
-                let panel = &mut self.tabs[self.active_tab].properties;
-                let len =
-                    crate::ui::properties::filtered_hatch_patterns(&panel.hatch_pattern_search)
-                        .len();
-                if index < len {
-                    panel.hatch_pattern_focus = index;
-                }
-                Task::none()
-            }
-
-            Message::PropHatchPatternNavigate(delta) => {
-                let panel = &mut self.tabs[self.active_tab].properties;
-                let len =
-                    crate::ui::properties::filtered_hatch_patterns(&panel.hatch_pattern_search)
-                        .len();
-                if len > 0 {
-                    panel.hatch_pattern_focus =
-                        (panel.hatch_pattern_focus as isize + delta as isize)
-                            .rem_euclid(len as isize) as usize;
-                }
-                Task::none()
-            }
-
-            Message::PropHatchPatternConfirm => {
-                let panel = &self.tabs[self.active_tab].properties;
-                let name =
-                    crate::ui::properties::filtered_hatch_patterns(&panel.hatch_pattern_search)
-                        .get(panel.hatch_pattern_focus)
-                        .map(|entry| entry.name.clone());
-                if let Some(name) = name {
-                    self.update(Message::PropHatchPatternChanged(name))
-                } else {
-                    Task::none()
-                }
-            }
-
-            Message::PropBoolToggle(field) => {
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                if !handles.is_empty() {
-                    self.push_undo_snapshot(i, "CHPROP");
-                    for &handle in &handles {
-                        match field {
-                            // Per-object annotative toggle: MTEXT/MULTILEADER carry
-                            // a native flag; single-line TEXT is annotative purely
-                            // by the presence of a per-object context. A doc-aware
-                            // toggle so turning it on synthesizes a real per-scale
-                            // representation and turning it off removes it (not just
-                            // the flag).
-                            "is_annotative" | "enable_annotation_scale" | "annotative_ctx" => {
-                                let doc = &self.tabs[i].scene.document;
-                                let cur = match doc.get_entity(handle) {
-                                    Some(acadrust::EntityType::MText(t)) => t.is_annotative,
-                                    Some(acadrust::EntityType::MultiLeader(m)) => {
-                                        m.enable_annotation_scale
-                                    }
-                                    // TEXT (and any other context-only type): its
-                                    // annotative state is whether a context exists.
-                                    Some(e) => crate::scene::annotative::is_annotative(doc, e),
-                                    None => continue,
-                                };
-                                crate::scene::annotative::set_entity_annotative(
-                                    &mut self.tabs[i].scene.document,
-                                    handle,
-                                    !cur,
-                                );
-                                // Turning it on also gives the object a real
-                                // per-scale representation at the current
-                                // annotation scale (not just the native flag),
-                                // so it interoperates as a genuine annotative
-                                // object. Off is handled inside set_entity_*.
-                                if !cur {
-                                    if let Some(sh) =
-                                        self.tabs[i].scene.creation_annotation_scale_handle()
-                                    {
-                                        crate::scene::annotative::create_annotation_context(
-                                            &mut self.tabs[i].scene.document,
-                                            handle,
-                                            sh,
-                                        );
-                                    }
-                                }
-                            }
-                            "invisible" => {
-                                if let Some(entity) =
-                                    self.tabs[i].scene.document.get_entity_mut(handle)
-                                {
-                                    crate::scene::view::dispatch::toggle_invisible(entity);
-                                }
-                            }
-                            // Uniform-scale checkbox on a block reference
-                            // (#427): checking collapses Y/Z onto X; unchecking
-                            // only switches the panel to per-axis rows.
-                            "ins_uniform" => {
-                                let scales = match self.tabs[i].scene.document.get_entity(handle) {
-                                    Some(acadrust::EntityType::Insert(ins)) => {
-                                        Some((ins.x_scale(), ins.y_scale(), ins.z_scale()))
-                                    }
-                                    _ => None,
-                                };
-                                let Some((sx, sy, sz)) = scales else { continue };
-                                let eq = (sx - sy).abs() < 1e-12 && (sx - sz).abs() < 1e-12;
-                                let checked =
-                                    eq && !self.props_asym_scale.contains(&handle.value());
-                                if checked {
-                                    self.props_asym_scale.insert(handle.value());
-                                } else {
-                                    self.props_asym_scale.remove(&handle.value());
-                                    if let Some(acadrust::EntityType::Insert(ins)) =
-                                        self.tabs[i].scene.document.get_entity_mut(handle)
-                                    {
-                                        ins.set_y_scale(sx);
-                                        ins.set_z_scale(sx);
-                                    }
-                                }
-                            }
-                            _ => {
-                                if let Some(entity) =
-                                    self.tabs[i].scene.document.get_entity_mut(handle)
-                                {
-                                    crate::scene::view::dispatch::apply_geom_prop(
-                                        entity, field, "toggle",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    self.invalidate_property_targets(i, &handles);
-                    self.tabs[i].dirty = true;
-                    self.refresh_properties();
-                }
-                Task::none()
-            }
-
-            Message::PropVertexStep(delta) => {
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                // Vertex navigation applies to a single selected polyline.
-                let n = if handles.len() == 1 {
-                    match self.tabs[i].scene.document.get_entity(handles[0]) {
-                        Some(acadrust::EntityType::LwPolyline(p)) => p.vertices.len(),
-                        Some(acadrust::EntityType::Polyline2D(p)) => p.vertices.len(),
-                        _ => 0,
-                    }
-                } else {
-                    0
-                };
-                if n > 0 {
-                    let cur = self.tabs[i].properties.prop_vertex.min(n - 1) as i64;
-                    // Wrap around so ◀ from the first vertex lands on the last.
-                    let next = (cur + delta as i64).rem_euclid(n as i64) as usize;
-                    self.tabs[i].properties.prop_vertex = next;
-                    self.tabs[i].properties.prop_vertex_indicator_active = next != cur as usize;
-                    self.refresh_properties();
-                }
-                Task::none()
-            }
-
-            Message::PropGeomChoiceChanged { field, value } => {
-                self.on_prop_geom_choice_changed(field, value)
-            }
-
-            Message::PropGeomInput { field, value } => {
-                self.tabs[self.active_tab]
-                    .properties
-                    .edit_buf
-                    .insert(field.to_string(), value);
-                Task::none()
-            }
-
-            Message::PropGeomCommit(field) => self.on_prop_geom_commit(field),
-
-            Message::PropGroupToggle(key) => {
-                let groups = &mut self.tabs[self.active_tab].properties.expanded_groups;
-                if !groups.remove(&key) {
-                    groups.insert(key);
-                }
-                Task::none()
-            }
-
-            Message::PropEditChoiceToggle => {
-                let panel = &mut self.tabs[self.active_tab].properties;
-                panel.edit_choice_open = !panel.edit_choice_open;
-                if panel.edit_choice_open {
-                    panel.hatch_pattern_picker_open = false;
-                    panel.hatch_pattern_search.clear();
-                }
-                Task::none()
-            }
-
-            Message::PropAttrInput { tag, value } => {
-                self.tabs[self.active_tab]
-                    .properties
-                    .edit_buf
-                    .insert(crate::ui::properties::attr_edit_key(&tag), value);
-                Task::none()
-            }
-
-            Message::PropAttrCommit(tag) => self.on_prop_attr_commit(tag),
-
-            Message::PropColorPickerToggle => {
-                let i = self.active_tab;
-                self.tabs[i].properties.color_picker_open =
-                    !self.tabs[i].properties.color_picker_open;
-                if self.tabs[i].properties.color_picker_open {
-                    self.tabs[i].properties.color_palette_open = false;
-                    self.tabs[i].properties.hatch_pattern_picker_open = false;
-                    self.tabs[i].properties.hatch_pattern_search.clear();
-                }
-                Task::none()
-            }
-
-            Message::PropBgColorPickerToggle => {
-                let i = self.active_tab;
-                self.tabs[i].properties.bg_color_picker_open =
-                    !self.tabs[i].properties.bg_color_picker_open;
-                Task::none()
-            }
-
-            Message::PropBgColorChanged(color) => {
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                if !handles.is_empty() {
-                    self.push_undo_snapshot(i, "CHPROP");
-                    for &handle in &handles {
-                        match self.tabs[i].scene.document.get_entity_mut(handle) {
-                            Some(acadrust::EntityType::MText(m)) => {
-                                m.background_color = color.clone();
-                                // Picking a colour turns the background on in Fill
-                                // mode (specific colour), preserving the frame bit.
-                                m.background_fill_flags =
-                                    (m.background_fill_flags & !0x02) | 0x01;
-                            }
-                            Some(acadrust::EntityType::Hatch(h)) => {
-                                crate::entities::hatch::set_background_color(h, &color);
-                            }
-                            _ => {}
-                        }
-                    }
-                    self.invalidate_property_targets(i, &handles);
-                    self.tabs[i].properties.bg_color_picker_open = false;
-                    self.tabs[i].dirty = true;
-                    self.refresh_properties();
-                }
-                Task::none()
-            }
-
-            Message::PropColorFieldToggle(field) => {
-                let i = self.active_tab;
-                let p = &mut self.tabs[i].properties;
-                p.open_color_field = if p.open_color_field.as_deref() == Some(field.as_str()) {
-                    None
-                } else {
-                    Some(field)
-                };
-                Task::none()
-            }
-
-            Message::PropColorFieldChanged { field, color } => {
-                let i = self.active_tab;
-                let handles = self.property_target_handles(i);
-                // Dim-line colour override (Leader / Dimension): write it as an
-                // ACAD_DSTYLE code-176 override (an ACI index) so it round-trips
-                // through DWG and DXF. RGB picks collapse to the nearest ACI, in
-                // line with the rest of the dim-colour stack (index-only through
-                // the file layer). Guarded to leaders / dimensions so a mixed
-                // selection can't stamp the override onto other entities.
-                if field == "dim_line_color" {
-                    let aci = color.approximate_index();
-                    let targets: Vec<acadrust::Handle> = handles
-                        .iter()
-                        .copied()
-                        .filter(|&h| {
-                            matches!(
-                                self.tabs[i].scene.document.get_entity(h),
-                                Some(acadrust::EntityType::Leader(_))
-                                    | Some(acadrust::EntityType::Dimension(_))
-                            )
-                        })
-                        .collect();
-                    if !targets.is_empty() {
-                        self.push_undo_snapshot(i, "CHPROP");
-                        for &handle in &targets {
-                            crate::entities::dim_override::set(
-                                &mut self.tabs[i].scene.document,
-                                handle,
-                                crate::entities::dim_override::DIMCLRD,
-                                Some(acadrust::xdata::XDataValue::Integer16(aci)),
-                            );
-                        }
-                        self.invalidate_property_targets(i, &targets);
-                        self.tabs[i].properties.open_color_field = None;
-                        self.tabs[i].dirty = true;
-                        self.refresh_properties();
-                    }
-                    return Task::none();
-                }
-                if !handles.is_empty() {
-                    self.push_undo_snapshot(i, "CHPROP");
-                    let idx = if field == "gradient_color_2" { 1 } else { 0 };
-                    for &handle in &handles {
-                        if let Some(acadrust::EntityType::Hatch(h)) =
-                            self.tabs[i].scene.document.get_entity_mut(handle)
-                        {
-                            while h.gradient_color.colors.len() <= idx {
-                                let value = if h.gradient_color.colors.is_empty() {
-                                    0.0
-                                } else {
-                                    1.0
-                                };
-                                h.gradient_color.colors.push(
-                                    acadrust::entities::hatch::GradientColorEntry {
-                                        value,
-                                        color: acadrust::types::Color::Index(7),
-                                    },
-                                );
-                            }
-                            h.gradient_color.colors[idx].color = color.clone();
-                        }
-                    }
-                    // Rebuild hatch seeds so the gradient fill picks up the new
-                    // colour (synced_hatch_models only patches the main colour).
-                    self.tabs[i].scene.populate_hatches_from_document();
-                    self.invalidate_property_targets(i, &handles);
-                    self.tabs[i].properties.open_color_field = None;
-                    self.tabs[i].dirty = true;
-                    self.refresh_properties();
-                }
-                Task::none()
-            }
-
-            Message::PropColorPickerClose => {
-                let i = self.active_tab;
-                self.tabs[i].properties.color_picker_open = false;
-                self.tabs[i].properties.color_palette_open = false;
-                self.tabs[i].properties.hatch_pattern_picker_open = false;
-                self.tabs[i].properties.hatch_pattern_search.clear();
-                Task::none()
-            }
-
-            Message::PropColorPaletteToggle => {
-                self.tabs[self.active_tab].properties.color_palette_open =
-                    !self.tabs[self.active_tab].properties.color_palette_open;
-                Task::none()
-            }
-
-            Message::LayoutSwitch(name) => {
-                self.layout_list_open = false;
-                self.on_layout_switch(name)
-            }
-
-            Message::BlockEditSwitch(name) => {
-                self.layout_list_open = false;
-                self.on_block_edit_switch(name)
-            }
-
-            Message::LayoutReorder { from, to, after } => {
-                let i = self.active_tab;
-                if self.tabs[i].is_start {
-                    return Task::none();
-                }
-                let mut paper: Vec<String> = self.tabs[i]
-                    .scene
-                    .layout_names()
-                    .into_iter()
-                    .skip(1)
-                    .collect();
-                let Some(from_index) = paper.iter().position(|name| name == &from) else {
-                    return Task::none();
-                };
-                let Some(to_index) = paper.iter().position(|name| name == &to) else {
-                    return Task::none();
-                };
-                let Some(insertion) =
-                    reorder_insertion_index(from_index, to_index, after, paper.len())
-                else {
-                    return Task::none();
-                };
-
-                let moved = paper.remove(from_index);
-                paper.insert(insertion, moved);
-                self.push_undo_snapshot(i, "LAYOUT REORDER");
-                self.tabs[i].scene.set_layout_tab_order(&paper);
-                self.tabs[i].dirty = true;
-                Task::none()
-            }
-
-            Message::LayoutCreate => self.on_layout_create(),
-
-            Message::LayoutDelete(name) => {
-                let i = self.active_tab;
-                let deleting_current = self.tabs[i].scene.current_layout == name;
-                let cancel_task = if deleting_current {
-                    self.cancel_active_command_for_space_change()
-                } else {
-                    Task::none()
-                };
-                self.push_undo_snapshot(i, "LAYOUT DEL");
-                let switch_task = if deleting_current {
-                    self.on_layout_switch("Model".to_string())
-                } else {
-                    Task::none()
-                };
-                if self.tabs[i].scene.delete_layout(&name) {
-                    self.layout_rename_state = None;
-                    self.command_line
-                        .push_output(crate::tf!("Layout \"{name}\" silindi").as_ref());
-                    self.tabs[i].dirty = true;
-                }
-                Task::batch([cancel_task, switch_task])
-            }
-
-            Message::LayoutRenameStart(name) => {
-                if name != "Model" {
-                    self.layout_rename_state = Some((name.clone(), name));
-                    // Focus the inline field so the user types into it
-                    // directly instead of the command line (issue #86).
-                    return iced::widget::operation::focus(iced::widget::Id::new(
-                        crate::ui::statusbar::LAYOUT_RENAME_INPUT_ID,
-                    ));
-                }
-                Task::none()
-            }
-
-            Message::LayoutRenameEdit(val) => {
-                if let Some((orig, _)) = &self.layout_rename_state {
-                    let orig = orig.clone();
-                    self.layout_rename_state = Some((orig, val));
-                }
-                Task::none()
-            }
-
-            Message::LayoutRenameCommit => self.on_layout_rename_commit(),
-
-            Message::LayoutRenameCancel => {
-                self.layout_rename_state = None;
-                Task::none()
-            }
-
-            // ── Layout Manager Panel ──────────────────────────────────────────
-            Message::LayoutManagerOpen => {
-                let i = self.active_tab;
-                if self.tabs[i].is_start {
-                    self.command_line
-                        .push_info(crate::t!("Open or create a drawing to manage layouts.").as_ref());
-                    return Task::none();
-                }
-                let current = self.tabs[i].scene.current_layout.clone();
-                self.layout_manager_selected = current.clone();
-                self.layout_manager_rename_buf = if current == "Model" {
-                    String::new()
-                } else {
-                    current
-                };
-                self.active_modal = Some(super::ModalKind::LayoutManager);
-                Task::none()
-            }
-            Message::LayoutManagerClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::LayoutManagerSelect(name) => {
-                self.layout_manager_rename_buf = if name == "Model" {
-                    String::new()
-                } else {
-                    name.clone()
-                };
-                self.layout_manager_selected = name;
-                Task::none()
-            }
-            Message::LayoutManagerRenameBuf(s) => {
-                self.layout_manager_rename_buf = s;
-                Task::none()
-            }
-            Message::LayoutManagerRenameCommit => {
-                let i = self.active_tab;
-                let old_name = self.layout_manager_selected.clone();
-                let new_name = self.layout_manager_rename_buf.trim().to_string();
-                if old_name == "Model" {
-                    self.command_line
-                        .push_error(crate::t!("Cannot rename the Model layout.").as_ref());
-                } else if new_name.is_empty() {
-                    self.command_line.push_error(crate::t!("Layout name cannot be empty.").as_ref());
-                } else if new_name == old_name {
-                    // no-op
-                } else {
-                    self.push_undo_snapshot(i, "LAYOUT RENAME");
-                    self.tabs[i].scene.rename_layout(&old_name, &new_name);
-                    if self.tabs[i].scene.current_layout == old_name {
-                        self.tabs[i].scene.set_current_layout(new_name.clone());
-                    }
-                    self.layout_manager_selected = new_name.clone();
-                    self.tabs[i].dirty = true;
-                    self.command_line
-                        .push_output(crate::tf!("Layout renamed: '{old_name}' → '{new_name}'").as_ref());
-                }
-                Task::none()
-            }
-            Message::LayoutManagerNew => {
-                let i = self.active_tab;
-                if self.tabs[i].is_start {
-                    self.command_line
-                        .push_info(crate::t!("Open or create a drawing to add a layout.").as_ref());
-                    return Task::none();
-                }
-                let existing = self.tabs[i].scene.layout_names();
-                let n = (1usize..)
-                    .find(|n| !existing.contains(&format!("Layout{n}")))
-                    .unwrap_or(1);
-                let name = format!("Layout{n}");
-                self.push_undo_snapshot(i, "LAYOUT NEW");
-                match self.tabs[i].scene.document.add_layout(&name) {
-                    Ok(_) => {
-                        self.tabs[i].dirty = true;
-                        self.layout_manager_selected = name.clone();
-                        self.layout_manager_rename_buf = name.clone();
-                        self.command_line
-                            .push_output(crate::tf!("Layout '{name}' created.").as_ref());
-                    }
-                    Err(e) => self.command_line.push_error(crate::tf!("LAYOUT: {e}").as_ref()),
-                }
-                Task::none()
-            }
-            Message::LayoutManagerDelete => {
-                let i = self.active_tab;
-                let name = self.layout_manager_selected.clone();
-                if name == "Model" {
-                    self.command_line
-                        .push_error(crate::t!("Cannot delete the Model layout.").as_ref());
-                    Task::none()
-                } else {
-                    let deleting_current = self.tabs[i].scene.current_layout == name;
-                    let cancel_task = if deleting_current {
-                        self.cancel_active_command_for_space_change()
-                    } else {
-                        Task::none()
-                    };
-                    self.push_undo_snapshot(i, "LAYOUT DELETE");
-                    let switch_task = if deleting_current {
-                        self.on_layout_switch("Model".to_string())
-                    } else {
-                        Task::none()
-                    };
-                    self.tabs[i].scene.delete_layout(&name);
-                    self.tabs[i].dirty = true;
-                    self.layout_manager_selected = "Model".to_string();
-                    self.layout_manager_rename_buf = String::new();
-                    self.command_line
-                        .push_output(crate::tf!("Layout '{name}' deleted.").as_ref());
-                    Task::batch([cancel_task, switch_task])
-                }
-            }
-            Message::LayoutManagerMoveLeft => {
-                let i = self.active_tab;
-                let name = self.layout_manager_selected.clone();
-                if name == "Model" {
-                    return Task::none();
-                }
-                let names = self.tabs[i].scene.layout_names();
-                // Find position among paper layouts only.
-                let paper: Vec<&str> = names.iter().skip(1).map(|s| s.as_str()).collect();
-                if let Some(pos) = paper.iter().position(|&n| n == name) {
-                    if pos > 0 {
-                        self.push_undo_snapshot(i, "LAYOUT REORDER");
-                        self.tabs[i].scene.swap_layout_order(&name, paper[pos - 1]);
-                        self.tabs[i].dirty = true;
-                    }
-                }
-                Task::none()
-            }
-            Message::LayoutManagerMoveRight => {
-                let i = self.active_tab;
-                let name = self.layout_manager_selected.clone();
-                if name == "Model" {
-                    return Task::none();
-                }
-                let names = self.tabs[i].scene.layout_names();
-                let paper: Vec<&str> = names.iter().skip(1).map(|s| s.as_str()).collect();
-                if let Some(pos) = paper.iter().position(|&n| n == name) {
-                    if pos + 1 < paper.len() {
-                        self.push_undo_snapshot(i, "LAYOUT REORDER");
-                        self.tabs[i].scene.swap_layout_order(&name, paper[pos + 1]);
-                        self.tabs[i].dirty = true;
-                    }
-                }
-                Task::none()
-            }
-            Message::LayoutManagerSetCurrent => {
-                let name = self.layout_manager_selected.clone();
-                let task = self.on_layout_switch(name.clone());
-                if self.tabs[self.active_tab].scene.current_layout == name {
-                    self.command_line
-                        .push_output(crate::tf!("Switched to layout '{name}'.").as_ref());
-                }
-                task
-            }
-
-            Message::SetTheme(theme) => {
-                self.ui_theme.name = theme.to_string();
-                self.ui_theme.palette =
-                    crate::app::config::UiThemePalette::from_iced(theme.seed());
-                self.theme_color_inputs = self.ui_theme.palette.hex_values();
-                self.active_theme = theme;
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-
-            // ── Keyboard Shortcuts Panel ──────────────────────────────────────
-            Message::ShortcutsPanelOpen => {
-                let mut rows: Vec<(String, String)> = self
-                    .shortcut_bindings
-                    .iter()
-                    .map(|(key, command)| (key.clone(), command.clone()))
-                    .collect();
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-                self.shortcut_editor_rows = rows;
-                self.active_modal = Some(super::ModalKind::Shortcuts);
-                Task::none()
-            }
-            Message::ShortcutsPanelClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::ShortcutEditorInput { idx, field, value } => {
-                use crate::ui::window::shortcuts::ShortcutField;
-                if let Some(row) = self.shortcut_editor_rows.get_mut(idx) {
-                    match field {
-                        ShortcutField::Key => row.0 = value.to_uppercase(),
-                        ShortcutField::Command => row.1 = value.to_uppercase(),
-                    }
-                }
-                Task::none()
-            }
-            Message::ShortcutEditorAdd => {
-                self.shortcut_editor_rows
-                    .push((String::new(), String::new()));
-                Task::none()
-            }
-            Message::ShortcutEditorRemove(idx) => {
-                if idx < self.shortcut_editor_rows.len() {
-                    self.shortcut_editor_rows.remove(idx);
-                }
-                Task::none()
-            }
-            Message::ShortcutEditorApply => {
-                self.apply_shortcut_editor_rows();
-                self.command_line.push_info(
-                    crate::tf!("{} shortcut(s) applied.", self.shortcut_bindings.len()).as_ref(),
-                );
-                Task::none()
-            }
-            Message::ShortcutPressed(key) => self.run_shortcut(&key),
-
-            // ── Command Alias Editor (ALIASEDIT) ──────────────────────────────
-            Message::AliasEditorOpen => {
-                // Seed the working buffer from the current table, sorted by alias
-                // so the list is stable and diffable.
-                let mut rows: Vec<(String, String)> = self
-                    .command_aliases
-                    .iter()
-                    .map(|(a, c)| (a.clone(), c.clone()))
-                    .collect();
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-                self.alias_editor_rows = rows;
-                self.active_modal = Some(super::ModalKind::Aliases);
-                Task::none()
-            }
-            Message::AliasEditorInput { idx, field, value } => {
-                use crate::ui::window::alias_editor::AliasField;
-                // Aliases and commands are stored uppercase; uppercasing as the
-                // user types keeps display and the committed table consistent.
-                let value = value.to_uppercase();
-                if let Some(rowdata) = self.alias_editor_rows.get_mut(idx) {
-                    match field {
-                        AliasField::Alias => rowdata.0 = value,
-                        AliasField::Command => rowdata.1 = value,
-                    }
-                }
-                Task::none()
-            }
-            Message::AliasEditorAdd => {
-                self.alias_editor_rows.push((String::new(), String::new()));
-                Task::none()
-            }
-            Message::AliasEditorRemove(idx) => {
-                if idx < self.alias_editor_rows.len() {
-                    self.alias_editor_rows.remove(idx);
-                }
-                Task::none()
-            }
-            Message::AliasEditorApply => {
-                self.apply_alias_editor_rows();
-                self.command_line.push_info(crate::tf!(
-                    "{} alias(es) applied.",
-                    self.command_aliases.len()
-                ).as_ref());
-                Task::none()
-            }
-
-            // ── Options / About windows ───────────────────────────────────
-            Message::OptionsOpen => {
-                self.active_modal = Some(super::ModalKind::Options);
-                Task::none()
-            }
-
-            Message::OptionsTabChanged(tab) => {
-                self.options_tab = tab;
-                Task::none()
-            }
-
-            Message::CursorSizeChanged(value) => {
-                self.cursor_size = value.clamp(1, 100);
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-
-            Message::PickBoxChanged(value) => {
-                self.pick_box = value.clamp(0, 50);
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-
-            Message::CursorTypeChanged(value) => {
-                self.cursor_type = value;
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-
-            Message::CrosshairColorChanged(value) => {
-                self.crosshair_color_input = value.clone();
-                if value.trim().is_empty() {
-                    self.crosshair_color = None;
-                    self.persist_settings_if_changed();
-                } else if let Some(rgb) = crate::app::config::parse_hex(&value) {
-                    self.crosshair_color = Some(rgb);
-                    self.persist_settings_if_changed();
-                }
-                Task::none()
-            }
-
-            Message::DefaultSaveFormatChanged(format) => {
-                self.default_save_format =
-                    crate::io::canonical_save_format(&format).to_string();
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-
-            Message::OptionsThemeChanged(name) => {
-                self.ui_theme.name = name;
-                if let Some(theme) =
-                    crate::app::config::builtin_theme(&self.ui_theme.name)
-                {
-                    self.ui_theme.palette =
-                        crate::app::config::UiThemePalette::from_iced(theme.seed());
-                    self.theme_color_inputs = self.ui_theme.palette.hex_values();
-                    self.active_theme = theme;
-                } else {
-                    self.ui_theme.name = "Custom".to_string();
-                    self.active_theme = self.ui_theme.to_iced();
-                }
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-
-            Message::OptionsThemeColorChanged(index, value) => {
-                if index >= self.theme_color_inputs.len() {
-                    return Task::none();
-                }
-                self.theme_color_inputs[index] = value.clone();
-                if self.ui_theme.palette.set_hex(index, &value) {
-                    self.ui_theme.name = "Custom".to_string();
-                    self.active_theme = self.ui_theme.to_iced();
-                    self.persist_settings_if_changed();
-                }
-                Task::none()
-            }
-
-            Message::FileAssocChanged(enabled) => {
-                // The same two calls FILEASSOC makes, so the checkbox and the
-                // command cannot leave the setting and the registration
-                // disagreeing.
-                self.file_assoc_enabled = enabled;
-                self.persist_settings_if_changed();
-                let outcome = if enabled {
-                    crate::io::file_association::register_as_handler()
-                } else {
-                    crate::io::file_association::unregister_handler()
-                };
-                match outcome {
-                    Ok(()) => {
-                        let said = if enabled {
-                            crate::t!("Registered as a .dwg/.dxf handler.")
-                        } else {
-                            crate::t!("No longer registered as a file handler.")
-                        };
-                        self.command_line.push_output(said.as_ref());
-                    }
-                    Err(why) => {
-                        // The setting is what the user asked for; the
-                        // registration is what the system allowed. Put the
-                        // checkbox back rather than showing a state that is not
-                        // true.
-                        self.file_assoc_enabled = !enabled;
-                        self.persist_settings_if_changed();
-                        self.command_line
-                            .push_error(crate::tf!("File association failed: {why}").as_ref());
-                    }
-                }
-                Task::none()
-            }
-            Message::LanguageChanged(language) => {
-                if self.language == language {
-                    return Task::none();
-                }
-                match crate::i18n::set_language(language) {
-                    Ok(()) => {
-                        self.language = language;
-                        self.persist_settings_if_changed();
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            let script = crate::scene::text::web_font::preload_language(
-                                &crate::i18n::active_language_tag(),
-                            );
-                            return Task::batch([
-                                Task::done(Message::PollWebFonts),
-                                Task::done(Message::ApplyWebFont(script)),
-                            ]);
-                        }
-                    }
-                    Err(error) => self
-                        .command_line
-                        .push_error(crate::tf!("Unable to change UI language: {error}").as_ref()),
-                }
-                Task::none()
-            }
-
-            Message::AboutOpen => {
-                self.active_modal = Some(super::ModalKind::About);
-                Task::none()
-            }
-
-            Message::CloseModal => {
-                if self.active_modal == Some(super::ModalKind::RecoveryPrompt) {
-                    return self.update(Message::RecoveryDecline);
-                }
-                let resume_open_queue = self.active_modal == Some(super::ModalKind::Recovery);
-                self.close_active_modal();
-                if resume_open_queue {
-                    self.drain_pending_open()
-                } else {
-                    Task::none()
-                }
-            }
-            Message::RecoveryClose => {
-                self.close_active_modal();
-                self.drain_pending_open()
-            }
-            Message::RecoveryAttempt => {
-                let open_id = self.next_open_id();
-                let Some(opening) = self.opening.as_mut() else {
-                    self.close_active_modal();
-                    return Task::none();
-                };
-                let model_bg = self.default_bg_color.unwrap_or([
-                    33.0 / 255.0,
-                    40.0 / 255.0,
-                    48.0 / 255.0,
-                    1.0,
-                ]);
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(path) = opening.source_path.clone() {
-                    let current_fingerprint =
-                        crate::io::edit_lock::FileFingerprint::capture(&path).ok();
-                    if current_fingerprint.as_ref() != opening.fingerprint.as_ref() {
-                        let progress = std::sync::Arc::new(crate::io::OpenProgressState::new(
-                            super::OPEN_PHASE_READING,
-                        ));
-                        opening.id = open_id;
-                        opening.state = progress.clone();
-                        opening.started = Instant::now();
-                        opening.recovery_error = None;
-                        opening.recovery_read_stats = None;
-                        opening.fingerprint = current_fingerprint;
-                        opening.size_bytes = std::fs::metadata(&path)
-                            .map(|metadata| metadata.len())
-                            .unwrap_or(0);
-                        self.close_active_modal();
-                        return Task::perform(
-                            crate::io::open_path_with_phase(path, progress, model_bg),
-                            move |result| Message::FileOpened(open_id, result),
-                        );
-                    }
-                }
-                let Some(initial_error) = opening.recovery_error.take() else {
-                    self.close_active_modal();
-                    return Task::none();
-                };
-                let initial_stats = opening.recovery_read_stats.take();
-                let Some(path) = opening.source_path.clone() else {
-                    self.close_active_modal();
-                    return Task::none();
-                };
-                let progress = std::sync::Arc::new(crate::io::OpenProgressState::new(
-                    super::OPEN_PHASE_READING,
-                ));
-                opening.id = open_id;
-                opening.state = progress.clone();
-                opening.started = Instant::now();
-                #[cfg(target_arch = "wasm32")]
-                let recovery_bytes = opening.recovery_bytes.take();
-                self.close_active_modal();
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    Task::perform(
-                        crate::io::recover_path_with_phase(
-                            path,
-                            progress,
-                            model_bg,
-                            initial_error,
-                            initial_stats,
-                        ),
-                        move |result| Message::FileOpened(open_id, result),
-                    )
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = model_bg;
-                    let Some(bytes) = recovery_bytes else {
-                        self.opening = None;
-                        return self.drain_pending_open();
-                    };
-                    Task::perform(
-                        crate::io::recover_web_bytes(
-                            path.to_string_lossy().into_owned(),
-                            bytes,
-                            progress,
-                            initial_error,
-                            initial_stats,
-                        ),
-                        move |outcome| Message::WebFileOpened(open_id, outcome),
-                    )
-                }
-            }
-            Message::RecoveryDecline => {
-                let declined = self.opening.take();
-                self.close_active_modal();
-                if let Some(opening) = declined {
-                    self.command_line.push_info(crate::tf!(
-                        "Recovery cancelled: \"{}\"",
-                        opening.name
-                    ).as_ref());
-                }
-                self.drain_pending_open()
-            }
-            Message::RecoverySaveAs => {
-                if !self.pending_opens.is_empty() {
-                    self.close_active_modal();
-                    return self.drain_pending_open();
-                }
-                let Some(tab_id) = self
-                    .recovery_report
-                    .as_ref()
-                    .and_then(|report| report.tab_id)
-                else {
-                    self.close_active_modal();
-                    return Task::none();
-                };
-                let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
-                    self.close_active_modal();
-                    return Task::none();
-                };
-                self.close_active_modal();
-                self.active_tab = i;
-                self.open_save_dialog_window(i)
-            }
-            Message::RecoveryShowLog => {
-                let Some(report) = self.recovery_report.as_ref() else {
-                    return Task::none();
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    if let Some(path) = &report.log_path {
-                        if let Err(error) = crate::sys::reveal_in_file_manager(path) {
-                            self.command_line.push_error(crate::tf!(
-                                "Could not show recovery log: {error}"
-                            ).as_ref());
-                        }
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let name = report.suggested_download_name();
-                    let body = report.log_text();
-                    crate::sys::download_bytes(&name, body.as_bytes());
-                }
-                Task::none()
-            }
-            Message::AttrEditorOpen(handle) => {
-                self.open_attribute_editor(handle);
-                Task::none()
-            }
-            Message::AttrEditorTab(t) => {
-                self.attr_editor_tab = t;
-                Task::none()
-            }
-            Message::AttrEditorSelect(idx) => {
-                if idx < self.attr_editor_rows.len() {
-                    self.attr_editor_selected = idx;
-                }
-                Task::none()
-            }
-            Message::AttrEditorInput { idx, value } => {
-                if let Some(r) = self.attr_editor_rows.get_mut(idx) {
-                    r.value = value;
-                }
-                Task::none()
-            }
-            Message::AttrEditorTextStyle(s) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.text_style = s;
-                }
-                Task::none()
-            }
-            Message::AttrEditorJustify(label) => {
-                if let Some((h, v)) =
-                    crate::ui::window::attribute_editor::justify_from_label(&label)
-                {
-                    if let Some(r) = self.attr_row_selected_mut() {
-                        r.h_align = h;
-                        r.v_align = v;
-                    }
-                }
-                Task::none()
-            }
-            Message::AttrEditorHeight(s) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.height = s;
-                }
-                Task::none()
-            }
-            Message::AttrEditorRotation(s) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.rotation = s;
-                }
-                Task::none()
-            }
-            Message::AttrEditorWidth(s) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.width_factor = s;
-                }
-                Task::none()
-            }
-            Message::AttrEditorOblique(s) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.oblique = s;
-                }
-                Task::none()
-            }
-            Message::AttrEditorBackwards(b) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.backwards = b;
-                }
-                Task::none()
-            }
-            Message::AttrEditorUpsideDown(b) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.upside_down = b;
-                }
-                Task::none()
-            }
-            Message::AttrEditorLayer(s) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.layer = s;
-                }
-                Task::none()
-            }
-            Message::AttrEditorLinetype(s) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.linetype = if s == "ByLayer" { String::new() } else { s };
-                }
-                Task::none()
-            }
-            Message::AttrEditorColor(label) => {
-                if let Some(c) = crate::ui::window::attribute_editor::color_from_label(&label) {
-                    if let Some(r) = self.attr_row_selected_mut() {
-                        r.color = c;
-                    }
-                }
-                Task::none()
-            }
-            Message::AttrEditorLineweight(lw) => {
-                if let Some(r) = self.attr_row_selected_mut() {
-                    r.line_weight = lw;
-                }
-                Task::none()
-            }
-            Message::AttrEditorApply => self.on_attr_editor_apply(),
-            Message::ModalGrab => {
-                // Start a drag; the first ModalDragMove seeds the reference.
-                self.modal_dragging = true;
-                self.modal_drag_last = None;
-                Task::none()
-            }
-            Message::ModalResizeGrab => {
-                // Start a resize; the first ModalDragMove seeds the reference.
-                self.modal_resizing = true;
-                self.modal_drag_last = None;
-                Task::none()
-            }
-            Message::ModalContentResized(size) => {
-                if !size.width.is_finite()
-                    || !size.height.is_finite()
-                    || size.width <= 0.0
-                    || size.height <= 0.0
-                {
-                    return Task::none();
-                }
-                let first_measurement = self.modal_content_size.replace(size).is_none();
-                if first_measurement {
-                    let initial_width = self.mtext_editor.as_ref().and_then(|editor| {
-                        editor.editing.is_none().then(|| {
-                            (size.width - 2.0 * super::view::overlay::MTEXT_PREVIEW_PAD)
-                                .max(80.0)
-                                / editor.preview_scale()
-                        })
-                    });
-                    if let (Some(editor), Some(width)) =
-                        (self.mtext_editor.as_mut(), initial_width)
-                    {
-                        editor.rect_width = f64::from(width.max(1e-6));
-                        self.rebuild_mtext_preview();
-                    }
-                }
-                Task::none()
-            }
-            Message::RibbonLayerFilterChanged(f) => {
-                self.ribbon.layer_filter = f;
-                Task::none()
-            }
-            Message::LayerManagerFilterChanged(f) => {
-                let i = self.active_tab;
-                self.tabs[i].layers.filter = f;
-                Task::none()
-            }
-            Message::LayerNameColGrab => {
-                // Start a Name-column divider drag; rides ModalDragMove.
-                self.layer_col_dragging = true;
-                self.modal_drag_last = None;
-                Task::none()
-            }
-            Message::ModalDragMove(p) => {
-                if let Some(last) = self.modal_drag_last {
-                    let (dx, dy) = (p.x - last.x, p.y - last.y);
-                    if self.layer_col_dragging {
-                        self.layer_name_col_w = (self.layer_name_col_w + dx).clamp(60.0, 640.0);
-                    } else if self.modal_resizing {
-                        // The grip sits bottom-right, so dragging out grows the
-                        // box. The delta is added to each dialog's natural size,
-                        // so clamp it at zero — dragging in past the natural size
-                        // does nothing (the natural size is the floor).
-                        let nx = (self.modal_resize.x + dx).max(0.0);
-                        let ny = (self.modal_resize.y + dy).max(0.0);
-                        let (rx, ry) = (nx - self.modal_resize.x, ny - self.modal_resize.y);
-                        self.modal_resize.x = nx;
-                        self.modal_resize.y = ny;
-                        // The box is centred, so shift the centre by half the
-                        // growth to pin the top-left corner — the grip then
-                        // tracks the cursor instead of drifting at half speed.
-                        self.modal_offset.x += rx * 0.5;
-                        self.modal_offset.y += ry * 0.5;
-                    } else if self.modal_dragging {
-                        self.modal_offset.x += dx;
-                        self.modal_offset.y += dy;
-                        // Clamp so the dialog stops at the window edge instead
-                        // of being squeezed (the off-centre padding shrinks the
-                        // dialog once it overlaps a border).
-                        if let Some((cw, ch)) = self.modal_outer_size() {
-                            let (ww, wh) = if self.mtext_editor.is_some() {
-                                self.vp_size
-                            } else {
-                                self.win_size
-                            };
-                            let max_x = ((ww - cw) * 0.5).max(0.0);
-                            let max_y = ((wh - ch) * 0.5).max(0.0);
-                            self.modal_offset.x = self.modal_offset.x.clamp(-max_x, max_x);
-                            self.modal_offset.y = self.modal_offset.y.clamp(-max_y, max_y);
-                        }
-                    }
-                }
-                if self.modal_dragging || self.modal_resizing || self.layer_col_dragging {
-                    self.modal_drag_last = Some(p);
-                }
-                Task::none()
-            }
-            Message::ModalDragRelease => {
-                self.modal_dragging = false;
-                self.modal_resizing = false;
-                self.layer_col_dragging = false;
-                self.modal_drag_last = None;
-                Task::none()
-            }
-
-            Message::AboutCopyInfo => {
-                let info = format!(
-                    "Open CAD Studio v{}\nOS: {}\nArch: {}",
-                    env!("CARGO_PKG_VERSION"),
-                    crate::ui::window::about::platform_name(),
-                    crate::ui::window::about::architecture_name(),
-                );
-                iced::clipboard::write(info).discard()
-            }
-
-            // ── Plugin Manager window ─────────────────────────────────────
-            Message::PluginManagerOpen => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.active_modal = Some(super::ModalKind::PluginManager);
-                    return Task::none();
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    // Refresh the on-disk external-plugin list each time the manager
-                    // opens so newly dropped-in packages show up.
-                    self.external_plugins = crate::plugin::external::discover();
-                    self.marketplace_status.clear();
-                    self.active_modal = Some(super::ModalKind::PluginManager);
-                    // Fetch the curated registry and release lists for linked repos.
-                    self.plugin_registry_loading = true;
-                    self.plugin_registry_error = None;
-                    self.plugin_registry_error_details_open = false;
-                    let mut tasks = vec![self.fetch_registry_task()];
-                    let release_repos: rustc_hash::FxHashSet<String> = self
-                        .plugin_repos
-                        .iter()
-                        .cloned()
-                        .chain(
-                            self.external_plugins
-                                .iter()
-                                .filter_map(|plugin| plugin.repository.clone()),
-                        )
-                        .collect();
-                    tasks.extend(
-                        release_repos
-                            .into_iter()
-                            .map(|r| self.fetch_releases_task(r)),
-                    );
-                    if self.selected_plugin_repo.is_none() {
-                        self.selected_plugin_repo = self
-                            .external_plugins
-                            .iter()
-                            .find_map(|plugin| plugin.repository.clone())
-                            .or_else(|| self.plugin_registry.first().map(|entry| entry.repo.clone()))
-                            .or_else(|| self.plugin_repos.first().cloned());
-                    }
-                    if let Some(repo) = self.selected_plugin_repo.clone() {
-                        if !self.plugin_readmes.contains_key(&repo)
-                            && self.plugin_readme_loading.insert(repo.clone())
-                        {
-                            tasks.push(self.fetch_plugin_readme_task(repo));
-                        }
-                    }
-                    return Task::batch(tasks);
-                }
-            }
-            Message::PluginManagerClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::SetPluginEnabled(id, enabled) => {
-                if enabled {
-                    self.disabled_plugins.remove(&id);
-                } else {
-                    self.disabled_plugins.insert(id);
-                }
-                self.rebuild_ribbon_modules();
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-            Message::PluginRepoInput(s) => {
-                self.plugin_repo_input = s;
-                Task::none()
-            }
-            Message::PluginSearchInput(s) => {
-                self.plugin_search_input = s;
-                Task::none()
-            }
-            Message::PluginRepoAdd => {
-                let Some(repo) =
-                    crate::plugin::external::normalize_repository(&self.plugin_repo_input)
-                else {
-                    self.marketplace_status =
-                        "Enter a GitHub URL or repository in owner/repo format.".to_string();
-                    return Task::none();
-                };
-                if self.plugin_repos.contains(&repo)
-                    || self.plugin_registry.iter().any(|entry| entry.repo == repo)
-                {
-                    self.marketplace_status = format!("{repo} is already in the catalog.");
-                    self.selected_plugin_repo = Some(repo.clone());
-                    if !self.plugin_readmes.contains_key(&repo)
-                        && self.plugin_readme_loading.insert(repo.clone())
-                    {
-                        return self.fetch_plugin_readme_task(repo);
-                    }
-                    return Task::none();
-                }
-                if self
-                    .external_plugins
-                    .iter()
-                    .any(|plugin| plugin.repository.as_deref() == Some(repo.as_str()))
-                {
-                    self.marketplace_status = format!("{repo} is already installed.");
-                    self.selected_plugin_repo = Some(repo.clone());
-                    if !self.plugin_readmes.contains_key(&repo)
-                        && self.plugin_readme_loading.insert(repo.clone())
-                    {
-                        return self.fetch_plugin_readme_task(repo);
-                    }
-                    return Task::none();
-                }
-                self.plugin_repos.push(repo.clone());
-                self.plugin_repo_input.clear();
-                self.persist_settings_if_changed();
-                self.marketplace_status = format!("Fetching releases for {repo}…");
-                self.selected_plugin_repo = Some(repo.clone());
-                self.plugin_readmes.remove(&repo);
-                self.plugin_readme_loading.insert(repo.clone());
-                Task::batch(vec![
-                    self.fetch_releases_task(repo.clone()),
-                    self.fetch_plugin_readme_task(repo),
-                ])
-            }
-            Message::PluginRepoRemove(repo) => {
-                self.plugin_repos.retain(|r| r != &repo);
-                self.repo_release_tags.remove(&repo);
-                self.repo_selected_tag.remove(&repo);
-                if self.selected_plugin_repo.as_deref() == Some(repo.as_str())
-                    && !self.plugin_registry.iter().any(|entry| entry.repo == repo)
-                {
-                    self.selected_plugin_repo =
-                        self.plugin_registry.first().map(|entry| entry.repo.clone());
-                }
-                self.persist_settings_if_changed();
-                Task::none()
-            }
-            Message::PluginRegistryFetched(Ok(entries)) => {
-                self.plugin_registry_loading = false;
-                self.plugin_registry_error = None;
-                self.plugin_registry_error_details_open = false;
-                // Fetch releases for every curated repo so the dropdowns fill in.
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    if self.selected_plugin_repo.is_none() {
-                        self.selected_plugin_repo = self
-                            .external_plugins
-                            .iter()
-                            .find_map(|plugin| {
-                                plugin.repository.clone().or_else(|| {
-                                    entries
-                                        .iter()
-                                        .find(|entry| entry.name.eq_ignore_ascii_case(&plugin.name))
-                                        .map(|entry| entry.repo.clone())
-                                })
-                            })
-                            .or_else(|| entries.first().map(|entry| entry.repo.clone()));
-                    }
-                    let mut tasks: Vec<_> = entries
-                        .iter()
-                        .map(|e| self.fetch_releases_task(e.repo.clone()))
-                        .collect();
-                    self.plugin_registry = entries;
-                    if let Some(repo) = self.selected_plugin_repo.clone() {
-                        if !self.plugin_readmes.contains_key(&repo)
-                            && self.plugin_readme_loading.insert(repo.clone())
-                        {
-                            tasks.push(self.fetch_plugin_readme_task(repo));
-                        }
-                    }
-                    return Task::batch(tasks);
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.plugin_registry = entries;
-                    Task::none()
-                }
-            }
-            Message::PluginRegistryFetched(Err(e)) => {
-                self.plugin_registry_loading = false;
-                self.plugin_registry_error = Some(e);
-                self.plugin_registry_error_details_open = false;
-                Task::none()
-            }
-            Message::PluginRegistryRetry => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.plugin_registry_loading = true;
-                    self.plugin_registry_error = None;
-                    self.plugin_registry_error_details_open = false;
-                    return self.fetch_registry_task();
-                }
-                #[cfg(target_arch = "wasm32")]
-                Task::none()
-            }
-            Message::PluginRegistryErrorDetailsToggle => {
-                if self.plugin_registry_error.is_some() {
-                    self.plugin_registry_error_details_open =
-                        !self.plugin_registry_error_details_open;
-                }
-                Task::none()
-            }
-            Message::PluginRegistryCopyDiagnostics => {
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(error) = &self.plugin_registry_error {
-                    return iced::clipboard::write(format!(
-                        "Open CAD Studio v{}\nOS: {}\nArchitecture: {}\nRegistry: {}\nError: {}",
-                        env!("CARGO_PKG_VERSION"),
-                        std::env::consts::OS,
-                        std::env::consts::ARCH,
-                        crate::plugin::marketplace::REGISTRY_URL,
-                        error,
-                    ))
-                    .discard();
-                }
-                Task::none()
-            }
-            Message::PatronsFetched(Ok(names)) => {
-                // Merge the hand-maintained supporters and rank everyone by
-                // amount (also sorts the web list, which arrives unsorted).
-                self.patrons = crate::patreon::merge_manual(names);
-                Task::none()
-            }
-            // No token / offline: still show any hand-maintained supporters
-            // (Start page shows a "Support on Patreon" prompt when empty).
-            Message::PatronsFetched(Err(_)) => {
-                self.patrons = crate::patreon::merge_manual(Vec::new());
-                Task::none()
-            }
-            Message::VideosFetched(Ok(videos)) => {
-                self.videos_loading = false;
-                self.set_videos(videos);
-                Task::none()
-            }
-            // Offline / markup change: keep whatever the on-disk cache seeded.
-            Message::VideosFetched(Err(_)) => {
-                self.videos_loading = false;
-                Task::none()
-            }
-            Message::DiscussionsFetched(Ok(discussions)) => {
-                self.discussions_loading = false;
-                self.discussions = discussions;
-                Task::none()
-            }
-            // Offline: keep the native cache (web leaves the panel empty).
-            Message::DiscussionsFetched(Err(_)) => {
-                self.discussions_loading = false;
-                Task::none()
-            }
-            Message::RecentThumbsLoaded(thumbs) => {
-                for (path, handle) in thumbs {
-                    self.recent_thumbs.insert(path, handle);
-                }
-                Task::none()
-            }
-            Message::PluginReleasesFetched(repo, Ok(releases)) => {
-                if let Some(first) = releases.first() {
-                    self.repo_selected_tag
-                        .entry(repo.clone())
-                        .or_insert_with(|| first.tag.clone());
-                }
-                if self.marketplace_status == format!("Fetching releases for {repo}…") {
-                    self.marketplace_status =
-                        format!(
-                            "Repository added. {} installable release(s) found.",
-                            releases.len()
-                        );
-                }
-                self.repo_release_tags.insert(repo, releases);
-                Task::none()
-            }
-            Message::PluginReleasesFetched(repo, Err(e)) => {
-                self.marketplace_status = format!("{repo}: {e}");
-                Task::none()
-            }
-            Message::PluginReleaseSelect(repo, tag) => {
-                self.repo_selected_tag.insert(repo, tag);
-                Task::none()
-            }
-            Message::PluginReadmeSelect(repo) => {
-                self.selected_plugin_repo = Some(repo.clone());
-                if self.plugin_readme_loading.contains(&repo) {
-                    return Task::none();
-                }
-                if matches!(self.plugin_readmes.get(&repo), Some(Ok(_))) {
-                    return Task::none();
-                }
-                // A second click on an error state acts as retry.
-                self.plugin_readmes.remove(&repo);
-                self.plugin_readme_loading.insert(repo.clone());
-                self.fetch_plugin_readme_task(repo)
-            }
-            Message::PluginReadmeFetched(repo, result) => {
-                self.plugin_readme_loading.remove(&repo);
-                self.plugin_readmes.insert(
-                    repo,
-                    result.map(|source| iced::widget::markdown::Content::parse(&source)),
-                );
-                Task::none()
-            }
-            Message::PluginInstall(repo) => {
-                let Some(tag) = self.repo_selected_tag.get(&repo).cloned() else {
-                    return Task::none();
-                };
-                self.marketplace_status = format!("Installing {repo} {tag}…");
-                self.install_task(repo, tag)
-            }
-            Message::PluginUpdate(repo, tag) => {
-                self.marketplace_status = format!("Updating {repo} to {tag}…");
-                self.install_task(repo, tag)
-            }
-            Message::PluginInstalled(Ok(id)) => {
-                self.marketplace_status = format!("Installed '{id}'. Restart to load it.");
-                self.plugin_load_errors.remove(&id);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.external_plugins = crate::plugin::external::discover();
-                }
-                Task::none()
-            }
-            Message::PluginInstalled(Err(e)) => {
-                self.marketplace_status = format!("Install failed: {e}");
-                Task::none()
-            }
-            Message::PluginUninstall(id) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    match crate::plugin::external::uninstall(&id) {
-                        Ok(()) => {
-                            self.marketplace_status =
-                                format!("Uninstalled '{id}'. Restart to unload it.");
-                            self.plugin_load_errors.remove(&id);
-                            self.external_plugins = crate::plugin::external::discover();
-                        }
-                        Err(e) => {
-                            self.marketplace_status = format!("Uninstall failed: {e}");
-                        }
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                let _ = id;
-                Task::none()
-            }
-            Message::PointStyleSetMode(mode) => {
-                self.set_point_mode_bits(!0, mode);
-                Task::none()
-            }
-            Message::PointStyleSizeRelative(relative) => {
-                self.point_size_relative = relative;
-                self.apply_point_size();
-                Task::none()
-            }
-            Message::PointStyleSizeInput(s) => {
-                self.point_size_buf = s;
-                Task::none()
-            }
-            Message::PointStyleApplySize => {
-                self.apply_point_size();
-                Task::none()
-            }
-            Message::PointStyleOk => {
-                self.apply_point_size();
-                self.close_active_modal();
-                Task::none()
-            }
-
-            Message::EnterViewport(handle) => {
-                let i = self.active_tab;
-                let context_changed = self.tabs[i].scene.active_viewport != Some(handle);
-                let cancel_task = if context_changed {
-                    self.cancel_active_command_for_space_change()
-                } else {
-                    Task::none()
-                };
-                let perf = crate::perf::enabled();
-                let total = Instant::now();
-                if context_changed {
-                    self.tabs[i].scene.clear_preview_wire();
-                }
-                // Clear paper-space selection before entering model space.
-                self.tabs[i].scene.deselect_all();
-                self.tabs[i].scene.active_viewport = Some(handle);
-                // Fold a stale UTM saved view onto the effective (auto-fit)
-                // centre so pan/zoom, paper↔model and the display all agree —
-                // otherwise the camera auto-fits to the model while the cursor
-                // math stays at the origin, jittering as pan toggles the two.
-                let phase = Instant::now();
-                self.tabs[i].scene.normalize_active_viewport_view();
-                let normalize_ms = phase.elapsed().as_secs_f64() * 1000.0;
-                // Grid/snap follow the entered viewport.
-                let phase = Instant::now();
-                self.adopt_view_display(i);
-                let display_ms = phase.elapsed().as_secs_f64() * 1000.0;
-                // Adopt the entered viewport's own per-viewport UCS.
-                let phase = Instant::now();
-                self.tabs[i].refresh_active_ucs();
-                let ucs_ms = phase.elapsed().as_secs_f64() * 1000.0;
-                let phase = Instant::now();
-                self.refresh_properties();
-                let properties_ms = phase.elapsed().as_secs_f64() * 1000.0;
-                self.command_line.push_output(crate::t!("MSPACE").as_ref());
-                if perf {
-                    crate::perf_record!(
-                        "[perf] viewport-enter total={:.2}ms normalize={:.2}ms display={:.2}ms ucs={:.2}ms properties={:.2}ms handle={}",
-                        total.elapsed().as_secs_f64() * 1000.0,
-                        normalize_ms,
-                        display_ms,
-                        ucs_ms,
-                        properties_ms,
-                        handle.value(),
-                    );
-                }
-                if context_changed {
-                    self.sync_dyn_fields();
-                }
-                cancel_task
-            }
-
-            Message::ExitViewport => {
-                let i = self.active_tab;
-                let context_changed = self.tabs[i].scene.active_viewport.is_some();
-                let cancel_task = if context_changed {
-                    self.cancel_active_command_for_space_change()
-                } else {
-                    Task::none()
-                };
-                if context_changed {
-                    self.tabs[i].scene.clear_preview_wire();
-                }
-                // Clear model-space selection before returning to paper space.
-                self.tabs[i].scene.deselect_all();
-                self.tabs[i].scene.active_viewport = None;
-                // Grid/snap return to the paper sheet's own state.
-                self.adopt_view_display(i);
-                // Paper space has no UCS — drop the viewport's UCS.
-                self.tabs[i].refresh_active_ucs();
-                self.refresh_properties();
-                self.command_line.push_output(crate::t!("PSPACE").as_ref());
-                if context_changed {
-                    self.sync_dyn_fields();
-                }
-                cancel_task
-            }
-
-            Message::MspaceCommand => {
-                let i = self.active_tab;
-                if self.tabs[i].scene.current_layout == "Model" {
-                    self.command_line
-                        .push_error(crate::t!("MS is only available in paper space layouts.").as_ref());
-                    return Task::none();
-                }
-                if self.tabs[i].scene.active_viewport.is_some() {
-                    // Already in MSPACE — nothing to do.
-                    return Task::none();
-                }
-                match self.tabs[i].scene.first_user_viewport() {
-                    Some(handle) => Task::done(Message::EnterViewport(handle)),
-                    None => {
-                        self.command_line
-                            .push_error(crate::t!("No viewport found in this layout.").as_ref());
-                        Task::none()
-                    }
-                }
-            }
-
-            Message::PspaceCommand => Task::done(Message::ExitViewport),
-
-            Message::Undo => {
-                // Mid-command Ctrl+Z: a drawing command steps itself back
-                // (PLINE pops the last vertex) instead of the document undo
-                // swallowing the whole in-progress object.
-                let i = self.active_tab;
-                let step = self.tabs[i]
-                    .active_cmd
-                    .as_mut()
-                    .and_then(|c| c.on_undo_step());
-                if let Some(r) = step {
-                    return self.apply_cmd_result(r);
-                }
-                self.undo_active_tab();
-                Task::none()
-            }
-            Message::Redo => {
-                self.redo_active_tab();
-                Task::none()
-            }
-
-            Message::UndoMany(steps) => {
-                self.ribbon.close_dropdown();
-                self.undo_steps(steps);
-                Task::none()
-            }
-
-            Message::RedoMany(steps) => {
-                self.ribbon.close_dropdown();
-                self.redo_steps(steps);
-                Task::none()
-            }
-
-            Message::Noop => Task::none(),
-            Message::StatusMenuTooltipHidden(hidden) => {
-                self.status_menu_tooltip_hidden = hidden;
-                if hidden {
-                    self.polar_custom_input.clear();
-                }
-                Task::none()
-            }
-
-            // ── Unsaved-changes dialog ────────────────────────────────────
-            Message::UnsavedDialogCancel => {
-                self.pending_close = None;
-                self.pending_tab_closes.clear();
-                self.close_unsaved_dialog_window()
-            }
-
-            Message::UnsavedDialogDiscard => self.on_unsaved_dialog_discard(),
-
-            Message::UnsavedDialogSave => self.on_unsaved_dialog_save(),
-
-            Message::AecDropSameVersion => self.on_aec_drop_same_version(),
-            Message::AecDropProceed => self.on_aec_drop_proceed(),
-            Message::AecDropBack => {
-                self.active_modal = Some(crate::app::ModalKind::SaveDialog);
-                Task::none()
-            }
-
-            Message::AutoSave => self.on_autosave(),
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::SaveFinished(outcome) => self.on_save_finished(outcome),
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::SaveFileInUseRetry => self.on_save_file_in_use_retry(),
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::SaveFileInUseSaveAs => self.on_save_file_in_use_save_as(),
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::SaveFileInUseCancel => {
-                self.close_active_modal();
-                Task::none()
-            }
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::ExternalChangeReload => self.on_external_change_reload(),
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::ExternalChangeSaveAs => self.on_external_change_save_as(),
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::ExternalChangeOverwrite => self.on_external_change_overwrite(),
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::ExternalChangeCancel => {
-                self.close_active_modal();
-                Task::none()
-            }
-
-            // ── Page Setup ────────────────────────────────────────────────
-            Message::UpdateCheckResult(latest) => {
-                let Some(info) = latest else {
-                    return Task::none();
-                };
-                self.update_notice_version = Some(info.version);
-                self.update_notice_body = Some(info.body);
-                self.active_modal = Some(super::ModalKind::UpdateNotice);
-                Task::none()
-            }
-            Message::UpdateNoticeClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::UpdateNoticeOpenRelease => {
-                let open = crate::sys::open_url(
-                    crate::io::update_check::RELEASES_PAGE,
-                    self.main_window,
-                );
-                self.close_active_modal();
-                open
-            }
-            Message::AssocPromptYes => {
-                self.file_assoc_enabled = true;
-                self.mark_assoc_prompted();
-                self.active_modal = None;
-                self.reset_modal_geometry();
-                // set_default_app registers the handler first, then makes us the
-                // default — boot no longer does this automatically.
-                Task::perform(
-                    crate::io::file_association::set_default_app(),
-                    Message::AssocResult,
-                )
-            }
-            Message::AssocPromptNo => {
-                self.file_assoc_enabled = false;
-                self.mark_assoc_prompted();
-                self.active_modal = None;
-                self.reset_modal_geometry();
-                Task::none()
-            }
-            Message::AssocResult(result) => {
-                match result {
-                    Ok(msg) => self.command_line.push_info(&msg),
-                    Err(err) => self
-                        .command_line
-                        .push_error(crate::tf!("Could not set default app: {err}").as_ref()),
-                }
-                Task::none()
-            }
-            Message::PlotDialogOpen => self.on_plot_dialog_open(),
-            Message::PlotDlg(m) => self.on_plot_dlg(m),
-            Message::BlockPalette(m) => self.on_block_palette(m),
-            Message::PrintAllOpen => self.on_print_all_open(),
-            Message::PrintAllToggle(name) => {
-                if let Some((_, selected)) = self
-                    .print_all_layouts
-                    .iter_mut()
-                    .find(|(layout, _)| layout == &name)
-                {
-                    *selected = !*selected;
-                }
-                Task::none()
-            }
-            Message::PrintAllSelectAll => {
-                for (_, selected) in &mut self.print_all_layouts {
-                    *selected = true;
-                }
-                Task::none()
-            }
-            Message::PrintAllSelectNone => {
-                for (_, selected) in &mut self.print_all_layouts {
-                    *selected = false;
-                }
-                Task::none()
-            }
-            Message::PrintAllOptions => self.on_print_all_options(),
-            Message::PrintAllPdf => {
-                let i = self.active_tab;
-                let stem = self.tabs[i]
-                    .current_path
-                    .as_deref()
-                    .and_then(|path| path.file_stem())
-                    .map(|name| format!("{}_layouts", name.to_string_lossy()))
-                    .unwrap_or_else(|| "drawing_layouts".into());
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let Some(window_id) = self.main_window else {
-                        return Task::done(Message::PrintAllPdfPath(None));
-                    };
-                    iced::window::run(window_id, move |parent| {
-                        crate::io::pdf_export::pick_pdf_path_owned(stem, parent)
-                    })
-                    .map(Message::PrintAllPdfPath)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = stem;
-                    self.command_line.push_error(
-                        crate::t!("PDF export is not available in the web version.").as_ref(),
-                    );
-                    Task::none()
-                }
-            }
-            Message::PrintAllPdfPath(None) => Task::none(),
-            Message::PrintAllPdfPath(Some(path)) => self.on_print_all_pdf_path_some(path),
-            Message::PrintAllPrint => self.on_print_all_print(),
-            Message::PrintAllFinished(result) => {
-                match result {
-                    Ok(message) => self.command_line.push_info(&message),
-                    Err(error) => {
-                        self.command_line.push_error(&error);
-                        if self.active_modal.is_none() {
-                            self.active_modal = Some(super::ModalKind::PrintAll);
-                            self.reset_modal_geometry();
-                        }
-                    }
-                }
-                Task::none()
-            }
-
-            // ── Plot / Export ─────────────────────────────────────────────
-            Message::PlotExport => {
-                let i = self.active_tab;
-                let stem = self.tabs[i]
-                    .current_path
-                    .as_deref()
-                    .and_then(|p: &std::path::Path| p.file_stem())
-                    .map(|s: &std::ffi::OsStr| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "drawing".into());
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let Some(window_id) = self.main_window else {
-                        return Task::done(Message::PlotExportPath(None));
-                    };
-                    iced::window::run(window_id, move |parent| {
-                        crate::io::pdf_export::pick_pdf_path_owned(stem, parent)
-                    })
-                    .map(Message::PlotExportPath)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    Task::perform(
-                        crate::io::pdf_export::pick_pdf_path_owned(stem),
-                        Message::PlotExportPath,
-                    )
-                }
-            }
-            Message::PlotExportPath(None) => Task::none(),
-            Message::PlotExportPath(Some(path)) => self.on_plot_export_path_some(path),
-
-            Message::PlotFormat(f) => {
-                self.plot_format = f;
-                Task::none()
-            }
-            Message::PlotOrientation(o) => {
-                self.plot_orientation = o;
-                Task::none()
-            }
-            Message::PlotWindowExport => {
-                let i = self.active_tab;
-                let stem = self.tabs[i]
-                    .current_path
-                    .as_deref()
-                    .and_then(|p: &std::path::Path| p.file_stem())
-                    .map(|s: &std::ffi::OsStr| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "drawing".into());
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let Some(window_id) = self.main_window else {
-                        return Task::done(Message::PlotWindowExportPath(None));
-                    };
-                    iced::window::run(window_id, move |parent| {
-                        crate::io::pdf_export::pick_pdf_path_owned(stem, parent)
-                    })
-                    .map(Message::PlotWindowExportPath)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    Task::perform(
-                        crate::io::pdf_export::pick_pdf_path_owned(stem),
-                        Message::PlotWindowExportPath,
-                    )
-                }
-            }
-            Message::PlotWindowExportPath(None) => Task::none(),
-            Message::PlotWindowExportPath(Some(path)) => self.on_plot_window_export_path_some(path),
-
-            Message::BackgroundIoFinished(result, reopen_plot) => {
-                match result {
-                    Ok(message) => self.command_line.push_info(&message),
-                    Err(error) => self.command_line.push_error(&error),
-                }
-                if reopen_plot {
-                    self.active_modal = Some(crate::app::ModalKind::Plot);
-                }
-                Task::none()
-            }
-
-            // ── Print to system printer ───────────────────────────────────────
-            Message::PrintToPrinter => self.on_print_to_printer(),
-            Message::PrintResult(Ok(printer)) => {
-                self.command_line
-                    .push_info(crate::tf!("Sent to printer: {printer}").as_ref());
-                Task::none()
-            }
-            Message::PrintResult(Err(e)) => {
-                self.command_line.push_error(crate::tf!("Print failed: {e}").as_ref());
-                Task::none()
-            }
-
-            // ── Plot Style Table ──────────────────────────────────────────────
-            Message::PlotStyleLoad => {
-                Task::perform(crate::io::pick_plot_style(), Message::PlotStyleLoaded)
-            }
-            Message::PlotStyleLoaded(Some(table)) => {
-                if table.is_stb {
-                    self.command_line.push_error(
-                        "Named plot style tables are not supported by the vector plotter.",
-                    );
-                    return Task::none();
-                }
-                self.plot_dialog.style_name = table.name.clone();
-                self.plot_dialog.style_missing = false;
-                self.command_line.push_output(crate::tf!(
-                    "Plot style '{}' loaded ({} color entries).",
-                    table.name,
-                    table
-                        .aci_entries
-                        .iter()
-                        .filter(|e| e.color.is_some())
-                        .count()
-                ).as_ref());
-                self.active_plot_style = Some(table);
-                self.plot_dialog.plot_styles = crate::io::plot_style::available_ctb_names();
-                Task::none()
-            }
-            Message::PlotStyleLoaded(None) => Task::none(),
-            Message::PlotStyleClear => {
-                self.active_plot_style = None;
-                self.plot_dialog.style_name.clear();
-                self.plot_dialog.style_missing = false;
-                self.command_line.push_output(crate::t!("Plot style table cleared.").as_ref());
-                Task::none()
-            }
-
-            // ── Plot Style Panel ──────────────────────────────────────────────
-            Message::PlotStylePanelOpen => {
-                // Initialise edit buffers for ACI 1.
-                self.plotstyle_panel_aci = 1;
-                let entry = self
-                    .active_plot_style
-                    .as_ref()
-                    .and_then(|t| t.aci_entries.get(1));
-                self.ps_color_buf = entry
-                    .and_then(|e| {
-                        e.color
-                            .map(|[r, g, b]| format!("#{:02X}{:02X}{:02X}", r, g, b))
-                    })
-                    .unwrap_or_default();
-                self.ps_lineweight_buf = entry
-                    .map(|e| e.lineweight.to_string())
-                    .unwrap_or("255".into());
-                self.ps_screening_buf = entry
-                    .map(|e| e.screening.to_string())
-                    .unwrap_or("100".into());
-                self.active_modal = Some(super::ModalKind::Plotstyle);
-                Task::none()
-            }
-            Message::PlotStylePanelClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::PlotStylePanelSelectAci(aci) => {
-                self.plotstyle_panel_aci = aci;
-                let entry = self
-                    .active_plot_style
-                    .as_ref()
-                    .and_then(|t| t.aci_entries.get(aci as usize));
-                self.ps_color_buf = entry
-                    .and_then(|e| {
-                        e.color
-                            .map(|[r, g, b]| format!("#{:02X}{:02X}{:02X}", r, g, b))
-                    })
-                    .unwrap_or_default();
-                self.ps_lineweight_buf = entry
-                    .map(|e| e.lineweight.to_string())
-                    .unwrap_or("255".into());
-                self.ps_screening_buf = entry
-                    .map(|e| e.screening.to_string())
-                    .unwrap_or("100".into());
-                Task::none()
-            }
-            Message::PlotStylePanelColorBuf(s) => {
-                self.ps_color_buf = s;
-                Task::none()
-            }
-            Message::PlotStylePanelLwBuf(s) => {
-                self.ps_lineweight_buf = s;
-                Task::none()
-            }
-            Message::PlotStylePanelScreenBuf(s) => {
-                self.ps_screening_buf = s;
-                Task::none()
-            }
-
-            Message::PlotStylePanelApply => self.on_plot_style_panel_apply(),
-
-            Message::PlotStylePanelSave => self.on_plot_style_panel_save(),
-
-            Message::PlotStylePanelSavePath(Some(path)) => {
-                let path = if path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("ctb"))
-                {
-                    path
-                } else {
-                    path.with_extension("ctb")
-                };
-                if let Some(table) = &self.active_plot_style {
-                    match table.save(&path) {
-                        Ok(()) => {
-                            let name = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                            if let Some(table) = self.active_plot_style.as_mut() {
-                                table.name = name.clone();
-                            }
-                            self.plot_dialog.style_name = name;
-                            self.plot_dialog.style_missing = false;
-                            self.plot_dialog.plot_styles =
-                                crate::io::plot_style::available_ctb_names();
-                            self.command_line.push_output(crate::tf!(
-                                "Plot style table saved to \"{}\".",
-                                path.display()
-                            ).as_ref());
-                        }
-                        Err(e) => self.command_line.push_error(crate::tf!("Save error: {e}").as_ref()),
-                    }
-                }
-                Task::none()
-            }
-            Message::PlotStylePanelSavePath(None) => Task::none(),
-
-            // ── TextStyle Font Browser ────────────────────────────────────────
-            Message::TextStyleDialogOpen => self.on_text_style_dialog_open(),
-            Message::TextStyleDialogClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::TextStyleDialogSelect(name) => {
-                self.stage_textstyle_bufs();
-                let i = self.active_tab;
-                self.textstyle_selected = name;
-                self.load_textstyle_bufs(i);
-                Task::none()
-            }
-            Message::TextStyleDialogTab(tab) => {
-                self.textstyle_tab = tab;
-                Task::none()
-            }
-            Message::TextStyleDialogCompare(name) => {
-                self.textstyle_compare = name;
-                Task::none()
-            }
-            Message::TextStyleDialogSetCurrent => {
-                // Staged: persists on Apply.
-                let i = self.active_tab;
-                let name = self.textstyle_selected.clone();
-                if self.tabs[i]
-                    .scene
-                    .document
-                    .text_styles
-                    .get(&name)
-                    .is_some_and(|style| !style.xref_dependent)
-                {
-                    self.tabs[i].scene.document.header.current_text_style_name = name.clone();
-                    self.sync_ribbon_styles();
-                    self.command_line
-                        .push_output(crate::tf!("Current text style: {}", name).as_ref());
-                }
-                Task::none()
-            }
-            Message::TextStyleDialogNew => {
-                self.style_new(crate::app::StyleKind::Text);
-                Task::none()
-            }
-            Message::TextStyleDialogCopy => {
-                self.style_copy(crate::app::StyleKind::Text);
-                Task::none()
-            }
-            Message::TextStyleDialogDelete => {
-                self.style_delete(crate::app::StyleKind::Text);
-                Task::none()
-            }
-            // ── Shared inline rename (all style managers) ─────────────────
-            Message::StyleRenameStart(kind, name) => {
-                self.style_rename_start(kind, name);
-                // Focus the freshly-shown rename field so the user can type
-                // immediately after the double click.
-                iced::widget::operation::focus(crate::ui::style::style_list::rename_input_id())
-            }
-            Message::StyleRenameEdit(s) => {
-                self.style_rename_buf = s;
-                Task::none()
-            }
-            Message::StyleRenameCommit(kind) => {
-                self.style_rename_commit(kind);
-                Task::none()
-            }
-            Message::StyleRenameCancel => {
-                self.style_rename_cancel();
-                Task::none()
-            }
-            Message::TextStyleEdit { field, value } => {
-                match field {
-                    "font" => self.textstyle_font = value,
-                    "width" => self.textstyle_width = value,
-                    "oblique" => self.textstyle_oblique = value,
-                    "height" => self.textstyle_height = value,
-                    "bigfont" => self.textstyle_bigfont = value,
-                    "ttf" => self.textstyle_ttf = value,
-                    _ => {}
-                }
-                Task::none()
-            }
-            Message::TextStyleToggle(field) => {
-                // Staged: mutate live for preview, persist on Apply.
-                let i = self.active_tab;
-                let name = self.textstyle_selected.clone();
-                if let Some(s) = self.tabs[i].scene.document.text_styles.get_mut(&name) {
-                    if s.xref_dependent {
-                        return Task::none();
-                    }
-                    match field {
-                        "backward" => s.flags.backward = !s.flags.backward,
-                        "upside_down" => s.flags.upside_down = !s.flags.upside_down,
-                        "vertical" => s.is_vertical = !s.is_vertical,
-                        "annotative" => s.annotative = !s.annotative,
-                        _ => {}
-                    }
-                }
-                Task::none()
-            }
-            Message::TextStyleApply => self.on_text_style_apply(),
-            Message::TextStyleFontPick(font_file) => {
-                // Staged: update the buffer + live style; persist on Apply.
-                let i = self.active_tab;
-                let name = self.textstyle_selected.clone();
-                if self.tabs[i]
-                    .scene
-                    .document
-                    .text_styles
-                    .get(&name)
-                    .is_some_and(|style| style.xref_dependent)
-                {
-                    return Task::none();
-                }
-                self.textstyle_font = font_file.clone();
-                if let Some(s) = self.tabs[i].scene.document.text_styles.get_mut(&name) {
-                    s.font_file = font_file;
-                }
-                Task::none()
-            }
-
-            // ── TableStyle Dialog ─────────────────────────────────────────────
-            Message::TableStyleDialogOpen => {
-                use acadrust::objects::ObjectType;
-                let i = self.active_tab;
-                self.tablestyle_selected = self.tabs[i]
-                    .scene
-                    .document
-                    .objects
-                    .values()
-                    .find_map(|o| {
-                        if let ObjectType::TableStyle(s) = o {
-                            Some(s.name.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| "Standard".to_string());
-                self.load_tablestyle_bufs(i);
-                self.active_modal = Some(super::ModalKind::TableStyle);
-                self.style_stage_begin();
-                Task::none()
-            }
-            Message::TableStyleDialogClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::TableStyleDialogSelect(name) => {
-                for row in 0..3 {
-                    let _ = self.on_table_style_cell_apply(row);
-                }
-                self.stage_tablestyle_bufs();
-                self.tablestyle_selected = name;
-                let i = self.active_tab;
-                self.load_tablestyle_bufs(i);
-                Task::none()
-            }
-            Message::TableStyleDialogTab(tab) => {
-                self.tablestyle_tab = tab;
-                Task::none()
-            }
-            Message::TableStyleDialogCompare(name) => {
-                self.tablestyle_compare = name;
-                Task::none()
-            }
-
-            Message::TableStyleEdit { field, value } => {
-                match field {
-                    "hmargin" => self.ts_hmargin = value,
-                    "vmargin" => self.ts_vmargin = value,
-                    "description" => self.ts_description = value,
-                    _ => {}
-                }
-                Task::none()
-            }
-
-            Message::TableStyleApply => {
-                for row in 0..3 {
-                    let _ = self.on_table_style_cell_apply(row);
-                }
-                self.stage_tablestyle_bufs();
-                self.style_stage_commit();
-                Task::none()
-            }
-
-            Message::TableStyleSetFlow(value) => {
-                use acadrust::objects::TableFlowDirection;
-                let i = self.active_tab;
-                if let Some(s) = self.tablestyle_mut(i) {
-                    s.flow_direction = match value.as_str() {
-                        "Up" => TableFlowDirection::Up,
-                        _ => TableFlowDirection::Down,
-                    };
-                }
-                Task::none()
-            }
-
-            Message::TableColorMore(row, field) => {
-                self.ts_color_open = if self.ts_color_open == Some((row, field)) {
-                    None
-                } else {
-                    Some((row, field))
-                };
-                Task::none()
-            }
-            Message::TableStyleCellEdit { row, field, value } => {
-                self.ts_color_open = None;
-                let r = row as usize;
-                if r < 3 {
-                    match field {
-                        "textstyle" => self.ts_cell_textstyle[r] = value,
-                        "height" => self.ts_cell_height[r] = value,
-                        "textcolor" => self.ts_cell_textcolor[r] = value,
-                        "fillcolor" => self.ts_cell_fillcolor[r] = value,
-                        "datatype" => self.ts_cell_datatype[r] = value,
-                        "unittype" => self.ts_cell_unittype[r] = value,
-                        "format" => self.ts_cell_format[r] = value,
-                        _ => {}
-                    }
-                }
-                Task::none()
-            }
-
-            Message::TableStyleBorderEdit {
-                cell,
-                border,
-                field,
-                value,
-            } => {
-                let (c, b) = (cell as usize, border as usize);
-                if c < 3 && b < 6 {
-                    match field {
-                        "lw" => self.ts_border_lw[c][b] = value,
-                        "color" => self.ts_border_color[c][b] = value,
-                        "spacing" => self.ts_border_spacing[c][b] = value,
-                        _ => {}
-                    }
-                }
-                Task::none()
-            }
-
-            Message::TableStyleBorderSetType {
-                cell,
-                border,
-                value,
-            } => {
-                use acadrust::objects::TableBorderType;
-                let i = self.active_tab;
-                if let Some(s) = self.tablestyle_mut(i) {
-                    if let Some(bd) =
-                        Self::ts_cell_of(s, cell).and_then(|c| Self::ts_border_of(c, border))
-                    {
-                        bd.border_type = match value.as_str() {
-                            "Double" => TableBorderType::Double,
-                            _ => TableBorderType::Single,
-                        };
-                    }
-                }
-                Task::none()
-            }
-
-            Message::TableStyleBorderToggleInvisible { cell, border } => {
-                let i = self.active_tab;
-                if let Some(s) = self.tablestyle_mut(i) {
-                    if let Some(bd) =
-                        Self::ts_cell_of(s, cell).and_then(|c| Self::ts_border_of(c, border))
-                    {
-                        bd.is_invisible = !bd.is_invisible;
-                    }
-                }
-                Task::none()
-            }
-
-            Message::TableStyleCellToggleFill(row) => {
-                let i = self.active_tab;
-                if let Some(s) = self.tablestyle_mut(i) {
-                    if let Some(c) = Self::ts_cell_of(s, row) {
-                        c.fill_enabled = !c.fill_enabled;
-                    }
-                }
-                Task::none()
-            }
-
-            Message::TableStyleCellSetAlign { row, value } => {
-                use acadrust::objects::CellAlignment;
-                let i = self.active_tab;
-                if let Some(s) = self.tablestyle_mut(i) {
-                    if let Some(c) = Self::ts_cell_of(s, row) {
-                        c.alignment = match value.as_str() {
-                            "TopLeft" => CellAlignment::TopLeft,
-                            "TopCenter" => CellAlignment::TopCenter,
-                            "TopRight" => CellAlignment::TopRight,
-                            "MiddleLeft" => CellAlignment::MiddleLeft,
-                            "MiddleRight" => CellAlignment::MiddleRight,
-                            "BottomLeft" => CellAlignment::BottomLeft,
-                            "BottomCenter" => CellAlignment::BottomCenter,
-                            "BottomRight" => CellAlignment::BottomRight,
-                            _ => CellAlignment::MiddleCenter,
-                        };
-                    }
-                }
-                Task::none()
-            }
-
-            Message::TableStyleCellApply(row) => self.on_table_style_cell_apply(row),
-
-            Message::TableStyleToggle(field) => {
-                use acadrust::objects::ObjectType;
-                let i = self.active_tab;
-                let name = self.tablestyle_selected.clone();
-                for obj in self.tabs[i].scene.document.objects.values_mut() {
-                    if let ObjectType::TableStyle(s) = obj {
-                        if s.name == name {
-                            match field {
-                                "title_sup" => s.title_suppressed = !s.title_suppressed,
-                                "header_sup" => s.header_suppressed = !s.header_suppressed,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Task::none()
-            }
-
-            Message::TableStyleToggleAnnotative => {
-                use acadrust::objects::ObjectType;
-                let i = self.active_tab;
-                let name = self.tablestyle_selected.clone();
-                for obj in self.tabs[i].scene.document.objects.values_mut() {
-                    if let ObjectType::TableStyle(s) = obj {
-                        if s.name == name {
-                            s.annotative = !s.annotative;
-                        }
-                    }
-                }
-                Task::none()
-            }
-
-            Message::TableStyleDialogNew => {
-                self.style_new(crate::app::StyleKind::Table);
-                Task::none()
-            }
-            Message::TableStyleDialogCopy => {
-                self.style_copy(crate::app::StyleKind::Table);
-                Task::none()
-            }
-            Message::TableStyleDialogDelete => {
-                self.style_delete(crate::app::StyleKind::Table);
-                Task::none()
-            }
-            Message::TableStyleDialogSetCurrent => {
-                // Staged: persists on Apply. The header field is the round-trip
-                // source of truth ($CTABLESTYLE); the ribbon mirrors it.
-                let i = self.active_tab;
-                let name = self.tablestyle_selected.clone();
-                if self
-                    .style_names(crate::app::StyleKind::Table)
-                    .contains(&name)
-                {
-                    self.tabs[i].scene.document.header.current_table_style_name = name.clone();
-                    self.ribbon.active_table_style = name.clone();
-                    self.command_line
-                        .push_output(crate::tf!("Current table style: {name}").as_ref());
-                }
-                Task::none()
-            }
-
-            // ── MLineStyle Dialog ─────────────────────────────────────────────
-            Message::MlStyleDialogOpen => self.on_ml_style_dialog_open(),
-            Message::MlStyleDialogClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::MlStyleDialogSelect(name) => {
-                self.stage_mlstyle_bufs();
-                self.mlstyle_selected = name;
-                let i = self.active_tab;
-                self.load_mlstyle_bufs(i);
-                Task::none()
-            }
-            Message::MlStyleDialogTab(tab) => {
-                self.mlstyle_tab = tab;
-                Task::none()
-            }
-            Message::MlStyleDialogCompare(name) => {
-                self.mlstyle_compare = name;
-                Task::none()
-            }
-            Message::MlStyleDialogSetCurrent => {
-                use acadrust::objects::ObjectType;
-                let i = self.active_tab;
-                let name = self.mlstyle_selected.clone();
-                let exists = self.tabs[i]
-                    .scene
-                    .document
-                    .objects
-                    .values()
-                    .any(|o| matches!(o, ObjectType::MLineStyle(s) if s.name == name));
-                if exists {
-                    // Staged: persists on Apply.
-                    self.tabs[i].scene.document.header.multiline_style = name.clone();
-                    self.command_line
-                        .push_output(crate::tf!("Current multiline style: {}", name).as_ref());
-                }
-                Task::none()
-            }
-            Message::MlStyleApply => {
-                self.stage_mlstyle_bufs();
-                self.style_stage_commit();
-                Task::none()
-            }
-            Message::MlStyleDialogNew => {
-                self.style_new(crate::app::StyleKind::MLine);
-                Task::none()
-            }
-            Message::MlStyleDialogCopy => {
-                self.style_copy(crate::app::StyleKind::MLine);
-                Task::none()
-            }
-            Message::MlStyleDialogDelete => {
-                self.style_delete(crate::app::StyleKind::MLine);
-                Task::none()
-            }
-            Message::MlStyleEdit { field, value } => {
-                match field {
-                    "description" => self.mln_description = value,
-                    "start_angle" => self.mln_start_angle = value,
-                    "end_angle" => self.mln_end_angle = value,
-                    "fill_color" => self.mln_fill_color = value,
-                    _ => {}
-                }
-                self.stage_mlstyle_bufs();
-                Task::none()
-            }
-            Message::MlStyleToggle(field) => {
-                let i = self.active_tab;
-                if let Some(style) = self.mlstyle_mut(i) {
-                    match field {
-                        "fill" => style.flags.fill_on = !style.flags.fill_on,
-                        "joints" => style.flags.display_joints = !style.flags.display_joints,
-                        "start_square" => style.flags.start_square_cap = !style.flags.start_square_cap,
-                        "start_inner" => style.flags.start_inner_arcs_cap = !style.flags.start_inner_arcs_cap,
-                        "start_round" => style.flags.start_round_cap = !style.flags.start_round_cap,
-                        "end_square" => style.flags.end_square_cap = !style.flags.end_square_cap,
-                        "end_inner" => style.flags.end_inner_arcs_cap = !style.flags.end_inner_arcs_cap,
-                        "end_round" => style.flags.end_round_cap = !style.flags.end_round_cap,
-                        _ => {}
-                    }
-                }
-                Task::none()
-            }
-            Message::MlStyleElementEdit { index, field, value } => {
-                if let Some(element) = self.mln_elements.get_mut(index) {
-                    match field {
-                        "offset" => element[0] = value,
-                        "color" => element[1] = value,
-                        "linetype" => element[2] = value,
-                        _ => {}
-                    }
-                }
-                self.stage_mlstyle_bufs();
-                Task::none()
-            }
-            Message::MlStyleElementAdd => {
-                let i = self.active_tab;
-                if let Some(style) = self.mlstyle_mut(i) {
-                    style
-                        .elements
-                        .push(acadrust::objects::MLineStyleElement::default());
-                }
-                self.load_mlstyle_bufs(i);
-                Task::none()
-            }
-            Message::MlStyleElementDelete(index) => {
-                let i = self.active_tab;
-                if let Some(style) = self.mlstyle_mut(i) {
-                    if style.elements.len() > 1 && index < style.elements.len() {
-                        style.elements.remove(index);
-                    }
-                }
-                self.load_mlstyle_bufs(i);
-                Task::none()
-            }
-
-            // ── MLeaderStyle Dialog ───────────────────────────────────────────
-            Message::MLeaderStyleDialogOpen => self.on_mleader_style_dialog_open(),
-            Message::MLeaderStyleDialogClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::MLeaderStyleDialogSelect(name) => {
-                self.stage_mleaderstyle_bufs();
-                self.mleaderstyle_selected = name;
-                let i = self.active_tab;
-                self.load_mleaderstyle_bufs(i);
-                Task::none()
-            }
-            Message::MLeaderStyleDialogTab(tab) => {
-                self.mleaderstyle_tab = tab;
-                Task::none()
-            }
-            Message::MLeaderStyleDialogCompare(name) => {
-                self.mleaderstyle_compare = name;
-                Task::none()
-            }
-            Message::MLeaderStyleDialogSetCurrent => self.on_mleader_style_dialog_set_current(),
-            Message::MLeaderStyleDialogNew => {
-                self.style_new(crate::app::StyleKind::MLeader);
-                Task::none()
-            }
-            Message::MLeaderStyleDialogCopy => {
-                self.style_copy(crate::app::StyleKind::MLeader);
-                Task::none()
-            }
-            Message::MLeaderStyleDialogDelete => {
-                self.style_delete(crate::app::StyleKind::MLeader);
-                Task::none()
-            }
-            Message::MLeaderStyleEdit { field, value } => self.on_mleader_style_edit(field, value),
-            Message::MLeaderStyleToggle(field) => {
-                let i = self.active_tab;
-                if let Some(s) = self.mleaderstyle_mut(i) {
-                    match field {
-                        "enable_landing" => s.enable_landing = !s.enable_landing,
-                        "enable_dogleg" => s.enable_dogleg = !s.enable_dogleg,
-                        "text_frame" => s.text_frame = !s.text_frame,
-                        "text_always_left" => s.text_always_left = !s.text_always_left,
-                        "annotative" => s.is_annotative = !s.is_annotative,
-                        "enable_block_scale" => s.enable_block_scale = !s.enable_block_scale,
-                        "enable_block_rotation" => {
-                            s.enable_block_rotation = !s.enable_block_rotation
-                        }
-                        _ => {}
-                    }
-                }
-                Task::none()
-            }
-            Message::MLeaderColorMore(field) => {
-                self.mls_color_open = if self.mls_color_open == Some(field) {
-                    None
-                } else {
-                    Some(field)
-                };
-                Task::none()
-            }
-            Message::MLeaderStyleSetEnum { field, value } => {
-                self.on_mleader_style_set_enum(field, value)
-            }
-            Message::MLeaderStyleLineWeightChanged(line_weight) => {
-                let i = self.active_tab;
-                if let Some(s) = self.mleaderstyle_mut(i) {
-                    s.line_weight = line_weight;
-                }
-                Task::none()
-            }
-            Message::MLeaderStyleSetHandle { field, value } => {
-                self.on_mleader_style_set_handle(field, value)
-            }
-            Message::MLeaderStyleApply => self.on_mleader_style_apply(),
-
-            // ── DimStyle Dialog ───────────────────────────────────────────────
-            Message::DimStyleDialogOpen => self.on_dim_style_dialog_open(),
-            Message::DimStyleDialogClose => {
-                self.close_active_modal();
-                Task::none()
-            }
-            Message::DimStyleDialogApply => {
-                let i = self.active_tab;
-                self.apply_dimstyle_bufs(i);
-                self.style_stage_commit();
-                Task::none()
-            }
-            Message::DimStyleDialogSelect(name) => {
-                let i = self.active_tab;
-                // Stage the current edits before switching so they aren't lost.
-                self.apply_dimstyle_bufs(i);
-                self.dimstyle_selected = name;
-                self.load_dimstyle_bufs(i);
-                Task::none()
-            }
-            Message::DimStyleDialogTab(tab) => {
-                self.dimstyle_tab = tab;
-                Task::none()
-            }
-            Message::DimStyleDialogCompare(name) => {
-                self.dimstyle_compare = name;
-                Task::none()
-            }
-            Message::DimStyleDialogNew => {
-                self.style_new(crate::app::StyleKind::Dim);
-                Task::none()
-            }
-            Message::DimStyleDialogCopy => {
-                self.style_copy(crate::app::StyleKind::Dim);
-                Task::none()
-            }
-            Message::DimStyleDialogSetCurrent => {
-                // Staged: persists on Apply.
-                let i = self.active_tab;
-                let read_only = self.tabs[i]
-                    .scene
-                    .document
-                    .dim_styles
-                    .get(&self.dimstyle_selected)
-                    .is_some_and(|style| {
-                        style.xref_reference
-                            || style.xref_dependent
-                            || !style.xref_handle.is_null()
-                    });
-                if read_only {
-                    return Task::none();
-                }
-                self.tabs[i].scene.document.header.current_dimstyle_name =
-                    self.dimstyle_selected.clone();
-                self.sync_ribbon_styles();
-                self.command_line.push_output(crate::tf!(
-                    "Current dim style set to '{}'.",
-                    self.dimstyle_selected
-                ).as_ref());
-                Task::none()
-            }
-            Message::DimStyleDialogDelete => {
-                self.style_delete(crate::app::StyleKind::Dim);
-                Task::none()
-            }
-            Message::DsEdit(field, val) => {
-                self.apply_ds_edit(field, val);
-                self.ds_color_open = None;
-                Task::none()
-            }
-            Message::DsToggle(field) => {
-                let separate_arrows = field == crate::app::DsField::Dimsah;
-                self.apply_ds_toggle(field);
-                if separate_arrows && self.ds_dimsah {
-                    let i = self.active_tab;
-                    if let Some(style) = self.tabs[i]
-                        .scene
-                        .document
-                        .dim_styles
-                        .get_mut(&self.dimstyle_selected)
-                    {
-                        if style.dimblk1.is_null() {
-                            style.dimblk1 = style.dimblk;
-                        }
-                        if style.dimblk2.is_null() {
-                            style.dimblk2 = style.dimblk1;
-                        }
-                    }
-                }
-                Task::none()
-            }
-            Message::DsToleranceMode(mode) => {
-                self.ds_dimlim = mode == "limits";
-                self.ds_dimtol = matches!(mode.as_str(), "symmetrical" | "deviation");
-                if mode == "symmetrical" {
-                    self.ds_dimtm = self.ds_dimtp.clone();
-                }
-                let gap = self.ds_dimgap.trim().parse::<f64>().unwrap_or(0.625).abs();
-                self.ds_dimgap = if mode == "basic" {
-                    format!("-{}", gap.max(f64::EPSILON))
-                } else {
-                    format!("{}", gap)
-                };
-                Task::none()
-            }
-            Message::DsZeroBase(field, base) => {
-                let current = match &field {
-                    crate::app::DsField::Dimzin => &self.ds_dimzin,
-                    crate::app::DsField::Dimaltz => &self.ds_dimaltz,
-                    crate::app::DsField::Dimalttz => &self.ds_dimalttz,
-                    crate::app::DsField::Dimtzin => &self.ds_dimtzin,
-                    _ => return Task::none(),
-                }
-                .trim()
-                .parse::<i16>()
-                .unwrap_or(0);
-                self.apply_ds_edit(field, ((current & !3) | (base & 3)).to_string());
-                Task::none()
-            }
-            Message::DsZeroFlag(field, bit) => {
-                let current = match &field {
-                    crate::app::DsField::Dimzin => &self.ds_dimzin,
-                    crate::app::DsField::Dimaltz => &self.ds_dimaltz,
-                    crate::app::DsField::Dimalttz => &self.ds_dimalttz,
-                    crate::app::DsField::Dimtzin => &self.ds_dimtzin,
-                    _ => return Task::none(),
-                }
-                .trim()
-                .parse::<i16>()
-                .unwrap_or(0);
-                self.apply_ds_edit(field, (current ^ bit).to_string());
-                Task::none()
-            }
-            Message::DsCenterMarkMode(mode) => {
-                let size = self.ds_dimcen.trim().parse::<f64>().unwrap_or(0.09).abs();
-                self.ds_dimcen = match mode.as_str() {
-                    "mark" => size.max(f64::EPSILON).to_string(),
-                    "lines" => format!("-{}", size.max(f64::EPSILON)),
-                    _ => "0".to_string(),
-                };
-                Task::none()
-            }
-            Message::DsColorMore(field) => {
-                self.ds_color_open = if self.ds_color_open.as_ref() == Some(&field) {
-                    None
-                } else {
-                    Some(field)
-                };
-                Task::none()
-            }
-            Message::OpenColorWindow(target, color) => {
-                self.color_pick_target = Some((target, color));
-                self.ds_color_open = None;
-                self.mls_color_open = None;
-                self.ts_color_open = None;
-                self.ribbon.close_dropdown();
-                let i = self.active_tab;
-                self.tabs[i].properties.color_picker_open = false;
-                self.tabs[i].layers.color_picker_row = None;
-                // `color_pick_target.is_some()` drives the iced_aw overlay.
-                Task::none()
-            }
-            Message::CloseColorPicker => {
-                self.color_pick_target = None;
-                Task::none()
-            }
-            Message::ColorWindowPick(color) => self.on_color_window_pick(color),
-            Message::DsSetHandle { field, value } => self.on_ds_set_handle(field, value),
+                    .get(layer)
+                    .and_then(crate::ui::color_select::drawing_colors::layer_identity);
+                return (color, false, name);
+            }
+            _ => return (color, false, None),
+        }
+        let mut colors = self
+            .property_target_handles(i)
+            .into_iter()
+            .filter_map(|handle| {
+                document
+                    .get_entity(handle)
+                    .map(|entity| (handle, entity.common().color))
+            })
+            .collect::<Vec<_>>();
+        let Some(&(first_handle, first)) = colors.first() else {
+            return (color, false, None);
+        };
+        if colors.iter().all(|&(_, c)| c == first) {
+            return (first, false, name_of(first_handle));
+        }
+        colors.sort_by_key(|&(handle, _)| handle);
+        let (newest_handle, newest) = colors.last().copied().unwrap_or((first_handle, color));
+        (newest, true, name_of(newest_handle))
+    }
+
+    /// The colour ByLayer stands for in the Select Color panel: the layer of
+    /// the newest selected object, or the current layer for new objects.
+    fn color_picker_layer_color(
+        &self,
+        target: &crate::app::ColorPickTarget,
+    ) -> Option<document::types::Color> {
+        let i = self.active_tab;
+        let document = &self.tabs[i].scene.session.document;
+        let layer = match target {
+            crate::app::ColorPickTarget::Properties => self
+                .property_target_handles(i)
+                .into_iter()
+                .max()
+                .and_then(|handle| document.get_entity(handle))
+                .map_or(self.tabs[i].active_layer.as_str(), |entity| {
+                    entity.as_entity().layer()
+                }),
+            crate::app::ColorPickTarget::Ribbon => self.tabs[i].active_layer.as_str(),
+            crate::app::ColorPickTarget::RibbonLayer(layer) => layer.as_str(),
+            _ => return None,
+        };
+        document.layers.get(layer).map(|layer| layer.color)
+    }
+
+    /// Read the built-in colour book and every `.acb` in the colour book
+    /// folder, once per session. A book in the folder replaces a built-in
+    /// one of the same name.
+    fn read_color_books(&mut self) {
+        if std::mem::replace(&mut self.colors.color_books_read, true) {
+            return;
+        }
+        self.colors.color_books = std::sync::Arc::new(crate::ui::color_select::book::read_all());
+    }
+
+    /// Colour the selected objects (or set the current colour when nothing
+    /// is selected). `name` is a colour-book identity, `BOOK$NAME`.
+    pub(super) fn set_property_color(
+        &mut self,
+        color: document::types::Color,
+        name: Option<String>,
+    ) -> Task<Message> {
+        let i = self.active_tab;
+        let mut handles = self.property_target_handles(i);
+        if handles.is_empty() {
+            let task = self.on_ribbon_color_changed(color);
+            self.ribbon.active_color_book = name.map(|name| (color, name));
+            self.refresh_properties();
+            return task;
+        }
+        self.color_picked_parts(i, &mut handles, color);
+        if handles.is_empty() {
+            self.tabs[i].properties.color_picker_open = false;
+            return Task::none();
+        }
+        self.apply_appearance_property_op(i, &handles, |app, handle| {
+            if let Some(entity) = app.tabs[i].scene.session.document.get_entity_mut(handle) {
+                crate::scene::view::dispatch::apply_named_color(entity, color, name.clone());
+            }
+        });
+        self.tabs[i].properties.color_picker_open = false;
+        Task::none()
+    }
+
+    /// Colour every selected layer (multi-select), not just one. `name` is a
+    /// colour-book identity, `BOOK$NAME`.
+    pub(super) fn set_layer_color(
+        &mut self,
+        color: document::types::Color,
+        name: Option<&str>,
+    ) -> Task<Message> {
+        let i = self.active_tab;
+        let names = self.selected_layer_names(i);
+        self.set_layer_colors(&names, color, name)
+    }
+
+    pub(super) fn set_ribbon_layer_color(
+        &mut self,
+        layer: &str,
+        color: document::types::Color,
+        name: Option<&str>,
+    ) -> Task<Message> {
+        if !matches!(
+            color,
+            document::types::Color::Index(1..=255) | document::types::Color::Rgb { .. }
+        ) || !self.tabs[self.active_tab]
+            .scene
+            .session
+            .document
+            .layers
+            .contains(layer)
+        {
+            return Task::none();
+        }
+        self.ribbon.close_dropdown();
+        self.note_recent_color(color);
+        self.set_layer_colors(&[layer.to_owned()], color, name)
+    }
+
+    fn set_layer_colors(
+        &mut self,
+        names: &[String],
+        color: document::types::Color,
+        name: Option<&str>,
+    ) -> Task<Message> {
+        let i = self.active_tab;
+        // Layers keep the book and the colour name apart.
+        let (book_name, color_name) = match name.map(|name| name.split_once('$')) {
+            Some(Some((book, name))) => (Some(book), Some(name)),
+            Some(None) => (None, name),
+            None => (None, None),
+        };
+        if !names.is_empty() {
+            let undo = self.begin_layer_undo(i, "LAYER COLOR", names);
+            for name in names {
+                if let Some(dl) = self.tabs[i].scene.session.document.layers.get_mut(name) {
+                    dl.color = color;
+                    dl.color_name = color_name.map(str::to_string);
+                    dl.book_name = book_name.map(str::to_string);
+                }
+            }
+            for row in self.tabs[i].layers.rows_named_mut(names) {
+                row.color = color;
+                row.color_name = color_name.map(str::to_string);
+                row.book_name = book_name.map(str::to_string);
+            }
+            self.tabs[i].dirty = true;
+            self.commit_layer_undo(i, undo);
+            // ByLayer color is baked into the cached wires at
+            // tessellation time, so bump the geometry epoch to
+            // invalidate the wire cache and repaint with the new color.
+            self.tabs[i].scene.invalidate_layer_dependencies(names);
+            self.tabs[i].layers.color_picker_row = None;
+            self.tabs[i].layers.color_full_palette = false;
+            self.sync_ribbon_layers();
+        }
+        Task::none()
+    }
+
+    pub(crate) fn note_recent_color(&mut self, color: document::types::Color) {
+        // Keep only real colours in the recent list. ByLayer / ByBlock / None
+        // are logical CAD states rather than reusable colours.
+        if matches!(
+            &color,
+            document::types::Color::Index(_) | document::types::Color::Rgb { .. }
+        ) {
+            // No duplicates: selecting an existing colour moves it to the front.
+            let recent = &mut self.tabs[self.active_tab].recent_colors;
+            if let Some(pos) = recent.iter().position(|c| c == &color) {
+                recent.remove(pos);
+            }
+
+            recent.insert(0, color);
+            recent.truncate(12);
         }
     }
 
@@ -7344,15 +2307,15 @@ impl OpenCADStudio {
     /// paper / drawing units); blank ratios when the scale isn't found.
     fn load_scale_editor(&mut self, name: &str) {
         let i = self.active_tab;
-        self.scale_manager_selected = name.to_string();
-        match self.tabs[i].scene.scale_paper_drawing(name) {
+        self.scale_list.scale_manager_selected = name.to_string();
+        match self.tabs[i].scene.session.scale_paper_drawing(name) {
             Some((p, d)) => {
-                self.scale_manager_paper_buf = format!("{p}");
-                self.scale_manager_drawing_buf = format!("{d}");
+                self.scale_list.scale_manager_paper_buf = format!("{p}");
+                self.scale_list.scale_manager_drawing_buf = format!("{d}");
             }
             None => {
-                self.scale_manager_paper_buf.clear();
-                self.scale_manager_drawing_buf.clear();
+                self.scale_list.scale_manager_paper_buf.clear();
+                self.scale_list.scale_manager_drawing_buf.clear();
             }
         }
     }
@@ -7361,25 +2324,52 @@ impl OpenCADStudio {
     /// its name (renaming is done inline in the list). Staged, no commit — so
     /// the ratio edit survives Apply *and* switching to another row. Editing a
     /// built-in fallback scale materialises it as a real one.
+    /// The open edit card shows a scale whose units are locked.
+    fn scale_card_units_locked(&self) -> bool {
+        !self.scale_list.scale_edit_adding
+            && self
+                .scale_list
+                .scale_rename
+                .as_deref()
+                .is_some_and(|old| self.scale_units_locked(self.active_tab, old))
+    }
+
+    /// A scale in use (by objects or as a viewport's annotation scale), the
+    /// current one and the drawing's unit scale keep their ratio: the card
+    /// shows their units greyed (measured).
+    pub(in crate::app) fn scale_units_locked(&self, i: usize, name: &str) -> bool {
+        !name.is_empty()
+            && (self.anno_scale_referenced(i, name)
+                || self.tabs[i]
+                    .scene
+                    .unit_scale_names()
+                    .iter()
+                    .any(|unit| unit.eq_ignore_ascii_case(name)))
+    }
+
     fn scale_apply_current(&mut self) {
         let i = self.active_tab;
-        let sel = self.scale_manager_selected.clone();
+        let sel = self.scale_list.scale_manager_selected.clone();
         if sel.is_empty() {
             return;
         }
-        let paper = self.scale_manager_paper_buf.trim().parse::<f64>().ok();
-        let drawing = self.scale_manager_drawing_buf.trim().parse::<f64>().ok();
+        let paper = styles::scale_number(&self.scale_list.scale_manager_paper_buf);
+        let drawing = styles::scale_number(&self.scale_list.scale_manager_drawing_buf);
         if let (Some(paper), Some(drawing)) = (paper, drawing) {
             if paper > 0.0 && drawing > 0.0 {
                 // Skip when the editor still holds the stored ratio, so merely
                 // navigating between scales doesn't dirty the drawing.
-                if let Some((cp, cd)) = self.tabs[i].scene.scale_paper_drawing(&sel) {
+                if let Some((cp, cd)) = self.tabs[i].scene.session.scale_paper_drawing(&sel) {
                     if (cp - paper).abs() < 1e-9 && (cd - drawing).abs() < 1e-9 {
                         return;
                     }
                 }
                 let changed = self.tabs[i].scene.edit_scale(&sel, &sel, paper, drawing)
-                    || (self.tabs[i].scene.scale_paper_drawing(&sel).is_none()
+                    || (self.tabs[i]
+                        .scene
+                        .session
+                        .scale_paper_drawing(&sel)
+                        .is_none()
                         && self.tabs[i].scene.add_scale(&sel, paper, drawing));
                 if changed {
                     self.scale_stage_mark();
@@ -7388,26 +2378,19 @@ impl OpenCADStudio {
         }
     }
 
-    /// Write the table-style editor buffers (margins / description) into the
+    /// Write the table-style editor buffer (description) into the
     /// selected style (staged, no commit), so edits survive switching as well
     /// as Apply.
     fn stage_tablestyle_bufs(&mut self) {
-        use acadrust::objects::ObjectType;
+        use document::objects::ObjectType;
         let i = self.active_tab;
-        let name = self.tablestyle_selected.clone();
-        let h: Option<f64> = self.ts_hmargin.trim().parse().ok();
-        let v: Option<f64> = self.ts_vmargin.trim().parse().ok();
-        let desc = self.ts_description.clone();
-        for obj in self.tabs[i].scene.document.objects.values_mut() {
+        let name = self.table_style_manager.tablestyle_selected.clone();
+        let desc = self.table_style_dialog.ts_description.clone();
+        for obj in self.tabs[i].scene.session.document.objects.values_mut() {
             if let ObjectType::TableStyle(s) = obj {
-                if s.name == name {
-                    if let Some(h) = h {
-                        s.horizontal_margin = h;
-                    }
-                    if let Some(v) = v {
-                        s.vertical_margin = v;
-                    }
+                if s.name == name && s.description != desc {
                     s.description = desc.clone();
+                    s.raw_dxf_codes = None;
                 }
             }
         }
@@ -7435,3 +2418,135 @@ impl OpenCADStudio {
         }
     }
 }
+
+#[cfg(test)]
+mod prop_pointer_tests;
+#[cfg(test)]
+mod row_error_tests;
+
+#[cfg(test)]
+mod anno_object_scale_keys_tests;
+#[cfg(test)]
+mod anno_scale_toggle_tests;
+#[cfg(test)]
+mod autosnap_magnet_tests;
+
+#[cfg(test)]
+mod dock_visibility_tests;
+#[cfg(test)]
+mod panel_list_keys_tests;
+
+#[cfg(test)]
+mod free_text_entry_tests;
+
+#[cfg(test)]
+mod block_list_keys_tests;
+
+/// Focus the layer-name field with its whole text selected, so typing
+/// replaces the name instead of reaching the command line (#2610).
+fn focus_layer_name_field() -> Task<Message> {
+    let id = crate::ui::window::layers::rename_input_id();
+    Task::batch([
+        iced::widget::operation::focus(id.clone()),
+        iced::widget::operation::select_all(id),
+    ])
+}
+
+/// Set or clear one bit of `SELECTIONPREVIEW`.
+fn set_preview_bit(current: u8, bit: u8, enabled: bool) -> u8 {
+    if enabled {
+        current | bit
+    } else {
+        current & !bit
+    }
+}
+
+/// Web autosave deadline (SAVETIME minutes), polled from a short tick: the
+/// first call arms it, a later one past it re-arms it and answers true.
+#[cfg(target_arch = "wasm32")]
+fn web_autosave_due(savetime_min: i32) -> bool {
+    use std::cell::Cell;
+    thread_local!(static DUE_MS: Cell<f64> = const { Cell::new(0.0) });
+    let now = js_sys::Date::now();
+    let period = savetime_min.max(0) as f64 * 60_000.0;
+    DUE_MS.with(|due| {
+        if period == 0.0 || due.get() == 0.0 {
+            due.set(if period == 0.0 { 0.0 } else { now + period });
+            return false;
+        }
+        let fire = now >= due.get();
+        if fire {
+            due.set(now + period);
+        }
+        fire
+    })
+}
+
+#[cfg(test)]
+mod layout_list_keys_tests;
+#[cfg(test)]
+mod point_style_dialog_tests;
+
+/// The MCP client config (`mcpServers` JSON) and the matching
+/// `claude mcp add` line for this install. AppImage and Flatpak builds are
+/// started through their launcher, not the binary inside the bundle.
+fn mcp_client_setup() -> (String, String) {
+    let (command, mut args): (String, Vec<String>) = if let Ok(id) = std::env::var("FLATPAK_ID") {
+        ("flatpak".into(), vec!["run".into(), id])
+    } else if let Ok(appimage) = std::env::var("APPIMAGE") {
+        (appimage, Vec::new())
+    } else {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "OpenCADStudio".into());
+        (exe, Vec::new())
+    };
+    args.push("--mcp".into());
+    let config = serde_json::json!({
+        "mcpServers": { "opencadstudio": { "command": command, "args": args } }
+    });
+    let config = serde_json::to_string_pretty(&config).unwrap_or_default();
+    let quoted: Vec<String> = std::iter::once(&command)
+        .chain(&args)
+        .map(|a| {
+            if a.contains(' ') {
+                format!("\"{a}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    let add_line = format!("claude mcp add opencadstudio -- {}", quoted.join(" "));
+    (config, add_line)
+}
+
+#[cfg(test)]
+mod doc_tab_layouts_tests;
+#[cfg(test)]
+mod style_list_keys_tests;
+
+#[cfg(test)]
+mod shortcut_suggestion_tests;
+
+#[cfg(test)]
+mod tool_list_keys_tests;
+
+#[cfg(test)]
+mod typed_numbers_tests;
+#[cfg(test)]
+mod typed_row_reads_tests;
+
+#[cfg(test)]
+mod dialog_enter_tests;
+#[cfg(test)]
+mod dialog_escape_tests;
+#[cfg(test)]
+mod dialog_tab_tests;
+#[cfg(test)]
+mod files_palette_keys_tests;
+#[cfg(test)]
+mod panel_tab_tests;
+#[cfg(test)]
+mod xref_manager_keys_tests;
+#[cfg(test)]
+mod xref_manager_open_tests;

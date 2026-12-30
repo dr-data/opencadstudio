@@ -1,19 +1,31 @@
-# Build the wasm web app and publish it to GitHub Pages on every release
-# (issue #45). No threads are used on wasm (rayon runs sequentially), so the
-# COOP/COEP headers GitHub Pages can't set are not needed.
 name: Deploy web (GitHub Pages)
 run-name: ${{ github.event.release.tag_name || github.ref_name }} Web
 
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+    secrets:
+      OCS_PATREON_TOKEN:
+        required: false
+      OCS_GITHUB_TOKEN:
+        required: false
   workflow_dispatch:
+    inputs:
+      build_main:
+        description: Build a web hotfix from main without changing the release tag
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  discussions: read
-  pages: write
-  id-token: write
 
 # Allow only one Pages deployment at a time.
 concurrency:
@@ -23,17 +35,67 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      discussions: read
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Resolve release source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          BUILD_MAIN: ${{ github.event_name == 'workflow_dispatch' && inputs.build_main }}
+        run: |
+          if [ -z "$RELEASE_TAG" ]; then
+            RELEASE_TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          COMMIT=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+          if [ -n "$RELEASE_COMMIT" ] && [ "$RELEASE_COMMIT" != "$COMMIT" ]; then
+            echo "::error::Release tag and commit do not match"
+            exit 1
+          fi
+          if [ "$BUILD_MAIN" = "true" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::Web hotfixes must run on main"
+              exit 1
+            fi
+            COMMIT="$GITHUB_SHA"
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ steps.source.outputs.commit }}
+          # Full history so build.rs can measure the distance from the
+          # release tag; a shallow clone would label the build `+g<hash>`.
+          fetch-depth: 0
+
+      - name: Validate release version
+        env:
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          git merge-base --is-ancestor "$RELEASE_TAG" HEAD
+          if [ -f scripts/release.py ]; then
+            python3 scripts/release.py versions --tag "$RELEASE_TAG"
+          else
+            VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+            test "v$VERSION" = "$RELEASE_TAG"
+          fi
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install trunk
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: trunk
 
@@ -46,16 +108,67 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install wasm-bindgen CLI
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen-version.outputs.version }}
 
-      # The rust <link> in index.html sets `data-cargo-no-default-features`,
-      # so this drops the `solid3d` feature (truck-meshalgo → lzma-sys C deps
-      # that can't cross-compile to wasm). `--public-url` matches the project
-      # page sub-path: https://<user>.github.io/OpenCADStudio/.
       - name: Build web bundle
-        run: trunk build --release --public-url /OpenCADStudio/
+        run: trunk build --locked --release --public-url /app/ --dist dist/app --html-output index.html web-app.html
+
+      - name: Stamp the service worker cache version
+        # web/sw.js ships a placeholder cache name; each deploy gets one
+        # derived from the bundle contents, so the new worker drops the
+        # previous deploy's cached assets when it activates.
+        run: |
+          test -f dist/app/sw.js
+          hash=$(find dist/app -type f ! -name sw.js -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c 1-12)
+          sed -i "s/^const CACHE_VERSION = \"[^\"]*\";/const CACHE_VERSION = \"$hash\";/" dist/app/sw.js
+          grep -q "^const CACHE_VERSION = \"$hash\";" dist/app/sw.js
+
+      - name: Check out current website
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          path: website
+
+      - name: Validate website
+        working-directory: website
+        run: python3 scripts/test_site.py
+
+      - name: Assemble landing page
+        working-directory: website
+        run: sh scripts/assemble-site.sh "$GITHUB_WORKSPACE/dist"
+
+      - name: Record website source
+        working-directory: website
+        run: git rev-parse HEAD > "$GITHUB_WORKSPACE/dist/site-version.txt"
+
+      - name: Record release version and source
+        env:
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+          RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          jq -n --arg version "${RELEASE_TAG#v}" --arg commit "$RELEASE_COMMIT" \
+            '{version: $version, commit: $commit}' > dist/app/release.json
+
+      # Attach the bundle to the release so a version can be pinned and
+      # self-hosted; it expects to be served from /app/. Taken before the
+      # site data below is added. A hotfix built from main attaches only when
+      # the release has no bundle (its own web build failed).
+      - name: Attach web bundle to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+          HOTFIX: ${{ github.event_name == 'workflow_dispatch' && inputs.build_main }}
+        run: |
+          ASSET="OpenCADStudio-$RELEASE_TAG-web.zip"
+          if [ "$HOTFIX" = "true" ] && gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' | grep -qxF "$ASSET"; then
+            echo "The release already has $ASSET; a hotfix leaves it as released."
+            exit 0
+          fi
+          (cd dist && zip -qr "../$ASSET" app)
+          gh release upload "$RELEASE_TAG" "$ASSET" --clobber --repo "$GITHUB_REPOSITORY"
 
       # GitHub Pages runs Jekyll, which ignores files; opt out so the
       # wasm-bindgen output is served verbatim.
@@ -78,7 +191,7 @@ jobs:
           from decimal import Decimal, ROUND_HALF_UP
           from pathlib import Path
 
-          output = Path("dist/supporters.json")
+          output = Path("dist/app/supporters.json")
           token = os.environ.get("OCS_PATREON_TOKEN", "")
           if not token:
               output.write_text("[]\n", encoding="utf-8")
@@ -145,7 +258,8 @@ jobs:
                   if latest is not None and name:
                       payments.append((name, latest[1], latest[2]))
               url = page.get("links", {}).get("next")
-              if not url:
+              # The bearer token goes only to Patreon's own API.
+              if not url or not url.startswith("https://www.patreon.com/api/"):
                   break
 
           rates = {"USD": Decimal("1")}
@@ -179,13 +293,11 @@ jobs:
           print(f"supporters: {len(supporters)}")
           PY
 
-      # Publish an OpenCADStudio-branded star-history chart for the README.
-      # The timestamp media type returns when each current stargazer starred
-      # the repository; the script follows every API page and emits both themes.
-      - name: Generate star history charts
+      # Publish separate light/dark charts for stars and release downloads.
+      - name: Generate project growth charts
         env:
           GITHUB_TOKEN: ${{ secrets.OCS_GITHUB_TOKEN }}
-        run: python3 scripts/generate-star-history.py --output-dir dist
+        run: python3 website/scripts/generate-star-history.py --output-dir dist
 
       # Browsers cannot reliably fetch YouTube playlist/oEmbed responses because
       # of CORS. Build a same-origin listing and thumbnail directory for the
@@ -202,8 +314,8 @@ jobs:
 
           playlist = "https://youtube.com/playlist?list=PLZq_TEkIFh9bAnoOX1HiCAunm3anZDBOl"
           fallback = Path("web/videos.json")
-          output = Path("dist/videos.json")
-          thumbs = Path("dist/video_thumbs")
+          output = Path("dist/app/videos.json")
+          thumbs = Path("dist/app/video_thumbs")
           thumbs.mkdir(parents=True, exist_ok=True)
           request_headers = {"User-Agent": "Mozilla/5.0"}
 
@@ -215,7 +327,7 @@ jobs:
           try:
               page = fetch(playlist).decode("utf-8", errors="replace")
               ids = []
-              for video_id in re.findall(r'"videoId":"([^"]+)"', page):
+              for video_id in re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', page):
                   if len(video_id) == 11 and video_id not in ids:
                       ids.append(video_id)
                   if len(ids) >= 50:
@@ -251,9 +363,7 @@ jobs:
           print(f"videos: {len(json.loads(output.read_text(encoding='utf-8')))}")
           PY
 
-      # GitHub's Discussions API is authenticated GraphQL. Generate a public,
-      # token-free snapshot next to the web app; discussion activity (including
-      # pin/unpin) triggers this workflow so pinned entries stay at the top.
+      # Publish a public snapshot of GitHub discussions.
       - name: Generate discussions.json
         env:
           GH_TOKEN: ${{ github.token }}
@@ -300,19 +410,49 @@ jobs:
                     updated_at: .updatedAt,
                     pinned
                   })' \
-            > dist/discussions.json
-          echo "discussions: $(jq 'length' dist/discussions.json)"
+            > dist/app/discussions.json
+          echo "discussions: $(jq 'length' dist/app/discussions.json)"
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: dist
 
   deploy:
     needs: build
     runs-on: ubuntu-22.04
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+      - name: Verify deployed release
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.request
+
+          expected = {"version": os.environ["RELEASE_TAG"].removeprefix("v"), "commit": os.environ["RELEASE_COMMIT"]}
+          url = os.environ["PAGE_URL"].rstrip("/") + "/app/release.json?commit=" + expected["commit"]
+          for attempt in range(12):
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as response:
+                      if json.load(response) == expected:
+                          print("Verified web release", expected["version"], expected["commit"])
+                          break
+              except (OSError, ValueError) as error:
+                  print(error)
+              time.sleep(10)
+          else:
+              raise SystemExit("Deployed web version does not match the release")
+          PY

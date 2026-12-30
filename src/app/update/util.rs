@@ -2,36 +2,64 @@
 
 use crate::scene::Scene;
 
-/// Parse a scale string like "1:50" or "2:1" into (numerator, denominator).
-/// Returns (1.0, 1.0) for "Fit" or unknown formats.
 /// Sync the model-space annotation scale into its named drawing variable and
 /// numeric header mirror before a save.
-pub(super) fn sync_annotation_scale_header(scene: &mut Scene) {
-    let anno = scene.annotation_scale;
+///
+/// The multiplier is a scale's own ratio whatever the drawing units, as
+/// `Scene::sync_annotation_scale_from_header` reads it: a metre drawing's
+/// "1:1" stays "1:1", though a viewport shows that ratio at 1:1000.
+pub(in crate::app) fn sync_annotation_scale_header(scene: &mut Scene) {
+    let anno = scene.display_settings.annotation_scale;
     let value = if anno.abs() > 1e-9 {
         1.0 / anno as f64
     } else {
         1.0
     };
-    let current = scene.document.header.current_annotation_scale.clone();
-    let current_matches = scene.scale_list().into_iter().any(|(name, factor, _)| {
-        name.eq_ignore_ascii_case(&current)
-            && (factor - anno).abs() < 0.001 * anno.max(0.001)
-    });
-    let name = if current_matches {
+    let draws_at_anno = |paper: f64, drawing: f64| {
+        ((drawing / paper) as f32 - anno).abs() < 0.001 * anno.max(0.001)
+    };
+    let current = scene.session.document.header.current_annotation_scale.clone();
+    let listed = scene.session.scale_paper_drawing(&current);
+    // A scale the drawing names but does not hold has the ratio in its name.
+    let ratio = listed.or_else(|| ratio_in_name(&current));
+    let kept = ratio.filter(|&(paper, drawing)| draws_at_anno(paper, drawing));
+    // The UI can display a fallback scale list for a drawing without SCALE
+    // objects. Materialize it before saving a reference to one of its scales.
+    scene.ensure_real_scale_list();
+    let name = if kept.is_some() {
         current
     } else {
         scene
             .scale_list()
             .into_iter()
-            .find(|(_, factor, _)| (factor - anno).abs() < 0.001 * anno.max(0.001))
             .map(|(name, _, _)| name)
+            .find(|name| {
+                scene
+                    .session
+                    .scale_paper_drawing(name)
+                    .is_some_and(|(paper, drawing)| draws_at_anno(paper, drawing))
+            })
             .unwrap_or_else(|| format_annotation_scale_name(anno))
     };
-    let hdr = &mut scene.document.header;
+    let hdr = &mut scene.session.document.header;
     hdr.current_annotation_scale = name.clone();
     hdr.annotation_scale_value = value;
-    crate::io::set_drawing_variable(&mut scene.document, "CANNOSCALE", &name);
+    let _ = scene.current_annotation_scale_handle();
+    if let (Some((paper, drawing)), None) = (kept, listed) {
+        // The standard scale of that name is converted to the drawing's unit.
+        let made = scene.session.scale_paper_drawing(&name);
+        if made.is_some_and(|(paper, drawing)| !draws_at_anno(paper, drawing)) {
+            scene.redefine_scale(&name, paper, drawing);
+        }
+    }
+    crate::io::set_drawing_variable(&mut scene.session.document, "CANNOSCALE", &name);
+}
+
+/// The paper and drawing units a ratio name ("1:50") gives.
+fn ratio_in_name(name: &str) -> Option<(f64, f64)> {
+    let (paper, drawing) = name.split_once(':')?;
+    let (paper, drawing) = (paper.trim().parse().ok()?, drawing.trim().parse().ok()?);
+    (paper > 0.0 && drawing > 0.0).then_some((paper, drawing))
 }
 
 /// Format an annotation-scale multiplier as a ratio name: 50.0 -> "1:50",
@@ -62,24 +90,9 @@ pub(super) fn layout_entry_name(s: &str) -> &str {
     s.trim_start_matches('*').trim_end_matches('*')
 }
 
-/// Infer the closest A-series paper label and orientation from sheet
-/// dimensions (mm). Falls back to A4 when nothing is close.
-pub(super) fn paper_label_from_dims(w: f64, h: f64) -> (String, String) {
-    use crate::io::paper_sizes::PaperSize;
-    let orient = if w >= h { "Landscape" } else { "Portrait" };
-    let (short, long) = if w <= h { (w, h) } else { (h, w) };
-    let mut best = ("A4".to_string(), f64::INFINITY);
-    for p in PaperSize::ALL {
-        let (pw, ph) = p.dimensions_mm(); // portrait: pw < ph
-        let err = (pw - short).abs() + (ph - long).abs();
-        if err < best.1 {
-            best = (p.label().to_string(), err);
-        }
-    }
-    (best.0, orient.to_string())
-}
-
-pub(super) fn parse_plot_scale(s: &str) -> (f64, f64) {
+/// Parse a scale string like "1:50" or "2:1" into (numerator, denominator).
+/// Returns (1.0, 1.0) for "Fit" or unknown formats.
+pub(in crate::app) fn parse_plot_scale(s: &str) -> (f64, f64) {
     if s == "Fit" {
         return (1.0, 1.0);
     }
@@ -91,20 +104,4 @@ pub(super) fn parse_plot_scale(s: &str) -> (f64, f64) {
         }
     }
     (1.0, 1.0)
-}
-
-/// Convert an internal `[r,g,b,a]` colour (0.0–1.0) to a persisted 0–255 RGB
-/// triplet, dropping alpha (backgrounds are always opaque).
-pub(super) fn f4_to_u3([r, g, b, _]: [f32; 4]) -> [u8; 3] {
-    [
-        (r * 255.0).round().clamp(0.0, 255.0) as u8,
-        (g * 255.0).round().clamp(0.0, 255.0) as u8,
-        (b * 255.0).round().clamp(0.0, 255.0) as u8,
-    ]
-}
-
-/// Inverse of [`f4_to_u3`]: a persisted 0–255 RGB triplet back to an opaque
-/// `[r,g,b,a]` colour.
-pub(super) fn u3_to_f4([r, g, b]: [u8; 3]) -> [f32; 4] {
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
 }

@@ -1,6 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <circle cx="10" cy="10" r="6" fill="none" stroke="#e0e0e0" stroke-width="1.4"/>
-  <line x1="14.5" y1="14.5" x2="20" y2="20" stroke="#4cc9f0" stroke-width="1.8" stroke-linecap="round"/>
-  <line x1="8" y1="10" x2="12" y2="10" stroke="#4cc9f0" stroke-width="1.2"/>
-  <line x1="10" y1="8" x2="10" y2="12" stroke="#4cc9f0" stroke-width="1.2"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><path d="M11.5 6.5A5 5 0 1 1 1.5 6.5A5 5 0 1 1 11.5 6.5Z" fill="none" stroke="#ffffff"/><path d="M10.5 10.5L14.5 14.5" fill="none" stroke="#ffffff"/><path d="M4.5 8.5L6.5 4.5L8.5 8.5" fill="none" stroke="#4a9eff"/></svg>

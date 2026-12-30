@@ -5,38 +5,51 @@
 // the real entity is re-tessellated into the scene's preview wires on every
 // change so the user sees the actual drawing result while typing.
 
-use acadrust::entities::mtext::AttachmentPoint;
-use acadrust::entities::mtext_format::{
-    parse_mtext, MTextColor, MTextDocument, MTextFont, MTextParagraph, MTextParagraphAlignment,
-    MTextSpan, ParagraphProperties, SpanProperties, StackingData, StackingType,
+use document::entities::mtext::AttachmentPoint;
+use document::entities::mtext_format::{
+    parse_mtext, MTextDocument, MTextFont, MTextParagraph, MTextSpan, ParagraphProperties,
+    SpanProperties, StackingData, StackingType,
 };
-use acadrust::types::Vector3;
-use acadrust::{EntityType, Handle, MText};
+use document::types::Vector3;
+use document::{EntityType, Handle, MText};
 use glam::DVec3;
 use iced::widget::text_editor;
+pub use crate::ui::messages::{EditorMenu, MTextFmt, ParaAlign, ParaNumber};
 
-/// Character-level format toggles applied to the current selection by the
-/// toolbar. Each maps to a DXF MTEXT inline code understood by the renderer
-/// in `entities/text_support.rs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MTextFmt {
-    Bold,
-    Italic,
-    Underline,
-    Overline,
-    Strike,
-    Uppercase,
-    Lowercase,
-}
+use crate::ui::window::mtext_dialogs::typed;
 
-/// Paragraph alignment written as `\pxq<l|c|r|j>;`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParaAlign {
-    Left,
-    Center,
-    Right,
-    Justify,
-}
+mod entity_options;
+// Lossless index of the raw MTEXT source and the source patches every
+// editing command goes through.
+mod raw_adapter;
+mod raw_clear;
+mod raw_commit;
+mod raw_edit;
+mod raw_field;
+mod raw_geometry;
+mod raw_list;
+pub(crate) mod context_menu;
+mod raw_paragraph_codes;
+pub(crate) mod prefs;
+mod raw_tools;
+pub(crate) mod import_text;
+mod tool_dialogs;
+pub(in crate::app) use raw_tools::ClearMode;
+mod ribbon;
+mod dialogs;
+mod raw_operations;
+mod raw_span;
+mod raw_stack;
+mod raw_style;
+mod style_from;
+pub(in crate::app) use raw_edit::FormatState;
+pub(in crate::app) use raw_field::locates_fields;
+#[cfg(test)]
+pub(in crate::app) use raw_field::operand_ranges;
+pub(in crate::app) use raw_list::ListKind;
+pub(in crate::app) use raw_stack::{FractionPart, Script};
+pub(in crate::app) use raw_style::{sets_whole_text, ValueOrigin};
+pub(in crate::app) use style_from::NEW_STYLE_NAME_ID;
 
 /// `pick_list`-friendly wrapper for the 9 attachment points.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,50 +88,145 @@ impl std::fmt::Display for JustifyChoice {
 
 /// Live state of the open MText editor. Absent (`None`) when no editor is up.
 pub struct MTextEditorState {
+    pub(super) suspends_ortho: bool,
+    /// Which editor this is: each one opens with a new number, so a file
+    /// read for an earlier editor does not go into this one.
+    pub(super) opened: u64,
     /// World insertion point (WCS, same convention the committed entity uses).
     pub pos: DVec3,
     /// The editable text buffer (raw value with inline codes).
     pub content: text_editor::Content,
-    /// Structured mirror of `content`, parsed via acadrust `parse_mtext` — the
+    /// Structured mirror of `content`, parsed via document `parse_mtext` — the
     /// target authority for the editor. Phase 1: passive mirror kept in sync on
     /// every rebuild, cross-checked against the rendered glyph boxes; later
     /// phases make it the source of truth and delete the raw-string path.
     pub doc: MTextDocument,
     /// Text height, edited as a string so partial input is allowed.
     pub height: String,
+    /// The height the editor opened with, saved exactly until the field is
+    /// edited, never re-read from the field's rounded text.
+    pub(super) height_opened: f64,
+    pub(super) height_dirty: bool,
     /// Text style name (entity field).
     pub style: String,
-    /// Global font family applied via a leading `\f<font>;` run ("" = style default).
+    /// The object font: the `\f`/`\F` that opens the source ("" = the style's).
     pub font: String,
     /// Global colour ACI (256 = ByLayer) applied via a leading `\C<aci>;`.
     pub color_aci: u16,
-    /// Global oblique angle, width factor, char spacing — leading `\Q`/`\W`/`\T`.
+    /// Global oblique angle and char spacing — leading `\Q`/`\T`.
     pub oblique: String,
-    pub width: String,
     pub char_space: String,
+    /// The width the text draws with: the style's width times the `\W` that
+    /// opens the source. Kept as typed, so partial input is allowed.
+    pub width: String,
+    /// What the current text style supplies where the source sets nothing.
+    pub object_style: raw_style::ObjectStyle,
+    /// The object colour set in the editor; `None` keeps the entity's own.
+    pub object_color: Option<document::types::Color>,
     /// Tessellated strokes of the current text, drawn in the editor's own
     /// preview area (NOT on the drawing canvas).
     pub preview_wires: Vec<WireModel>,
     /// Paragraph attachment / justification (entity field).
     pub attachment: AttachmentPoint,
     /// Line spacing factor (entity field).
-    pub line_spacing: f32,
+    pub line_spacing: f64,
+    /// Whether the spacing is at least the factor or exactly it (entity
+    /// field of an MTEXT and of a multileader's text).
+    pub line_spacing_style: document::entities::LineSpacingStyle,
+    /// The spacing factor as typed while it is not a valid factor yet.
+    pub line_spacing_draft: Option<String>,
+    /// Object rotation in degrees, kept as typed so partial input is allowed.
+    pub rotation: String,
+    /// The rotation field was edited; until then the opened angle is kept
+    /// exactly, never re-derived from the field's rounded degrees.
+    pub(super) rotation_dirty: bool,
+    /// A new text's working plane is the drawing's XY plane.
+    pub(super) rotation_plane_supported: bool,
+    /// The angle (radians) a text without an MTEXT original is drawn at: a
+    /// multileader's label, so the editor shows it as it shows in the
+    /// drawing. Zero for a new text.
+    pub(super) opened_rotation: f64,
+    /// The directions in the drawing that angle goes by, along the text's X and
+    /// Y: those of its plane, or of the working plane a new text is written in.
+    pub(super) axes: [DVec3; 2],
     /// Fixed MText box width (drawing units). The text wraps within this —
     /// it is NOT derived from the typed content, so adding characters wraps
     /// to the next line instead of stretching the box into one long line.
     pub rect_width: f64,
+    /// The width was set by the MTEXT command's box (or its Width option):
+    /// the editor keeps it instead of fitting its own size.
+    pub keep_width: bool,
+    /// A multileader's label: without a width it is edited unwrapped, as the
+    /// drawing shows it, and the frame hugs the text.
+    pub hug_text: bool,
+    /// The box width as typed in the status bar while it is not a valid
+    /// width yet; `None` shows `rect_width` itself.
+    pub rect_width_draft: Option<String>,
+    /// A ruler drag is under way: the whole drag is one undo step.
+    pub(super) box_dragging: bool,
+    pub(super) height_dragging: bool,
+    pub rect_height: String,
+    pub annotative: bool,
+    pub column_type: i16,
+    pub column_count: String,
+    pub column_auto_height: bool,
+    pub column_flow_reversed: bool,
+    pub column_width: String,
+    pub column_gutter: String,
+    pub paragraph_first_indent: String,
+    pub paragraph_left_indent: String,
+    pub paragraph_right_indent: String,
+    pub paragraph_space_before: String,
+    pub paragraph_space_after: String,
+    pub find_text: String,
+    pub replace_text: String,
+    undo: Vec<raw_commit::EditorSnapshot>,
+    redo: Vec<raw_commit::EditorSnapshot>,
     /// `Some` when editing an existing entity; `None` for a fresh MText.
     pub editing: Option<Handle>,
+    /// The undo run of the command that made `editing` and opened this
+    /// editor as it ended: the text this editor commits joins that run.
+    pub(super) joins_run: Option<u64>,
     /// When true the panel shows the rendered preview; when false the raw
     /// code/text input. Toggled so the two never stack.
     pub show_preview: bool,
-    /// Whether the toolbar colour picker popup is open.
-    pub color_picker_open: bool,
+    /// The colour list that is open.
+    pub color_list_open: Option<crate::ui::messages::MTextColorList>,
+    /// The toolbar font picker.
+    pub font_picker: crate::ui::font_picker::FontPickerState,
+    /// The open toolbar menu.
+    pub menu: Option<EditorMenu>,
+    /// The Background menu's mask while it differs from the stored one.
+    pub mask_draft: Option<entity_options::MaskDraft>,
+    /// The Position menu's direction while it differs from the stored one.
+    pub direction: Option<document::entities::DrawingDirection>,
+    /// The native FIELDs of the edited MTEXT, located in its value: the
+    /// text around them is edited, their own text is not.
+    pub(super) field_host: Option<raw_field::FieldHost>,
+    /// The fields inside a table formula cell's shown formula, as editor
+    /// cell ranges (`None` once an edit touched one), with the text they
+    /// were placed in.
+    pub(super) cell_operands: Vec<(
+        Option<std::ops::Range<usize>>,
+        crate::entities::table::FormulaOperand,
+    )>,
+    pub(super) cell_operands_text: String,
+    /// The Fraction panel's parts while it is open.
+    pub fraction: Option<raw_stack::FractionDraft>,
+    /// The name typed for a new style from the selection.
+    pub new_style_name: String,
+    /// B / I / U / overline / S switched with nothing selected, for the
+    /// next typed text. Any caret move or new selection drops it.
+    pub(super) typing_format: raw_edit::TypingFormat,
     /// Per-visible-character boxes (world XY, world_offset already removed) for
     /// click-to-select in the preview, and the current selection as a visible-
     /// character range `[start, end)`.
     pub glyph_boxes: Vec<crate::entities::text_support::GlyphBox>,
     pub sel: Option<(usize, usize)>,
+    /// A height / oblique / width / tracking field typed while text is
+    /// selected: it styles the selection, not the whole text, so it is shown
+    /// from here for as long as that selection stands (#2194).
+    pub span_input: Option<((usize, usize), &'static str, String)>,
     /// Anchor offset for an in-progress drag selection.
     pub sel_anchor: usize,
     /// Text caret as a visible-character offset (0..=count). Used for typing
@@ -130,51 +238,156 @@ pub struct MTextEditorState {
     /// Canvas-space anchor where the toolbar + text area are drawn (the
     /// insertion-point click position).
     pub screen_anchor: iced::Point,
+    /// Displacement and pointer state of the floating formatting bar.
+    pub toolbar_offset: iced::Vector,
+    pub toolbar_drag_last: Option<iced::Point>,
+    pub toolbar_dragging: bool,
     /// The entity as it was opened, when editing an existing MText. `build_mtext`
     /// starts from this so every field the toolbar doesn't touch — columns,
     /// rotation, normal, background fill, defined height, annotative flag —
     /// survives the edit instead of resetting to `MText::default()`. `None` for
     /// a freshly created MText, which has nothing to preserve.
     pub original: Option<MText>,
+    /// Tab owning the existing MTEXT hidden while its draft is displayed.
+    pub(super) hidden_source_tab: Option<u64>,
+    /// The ruler above the text shows (Text Editor > Options > Ruler).
+    pub ruler: bool,
+    /// Letters typed come in upper case (Text Editor > Tools > All CAPS).
+    pub auto_caps: bool,
+    /// Match is on: the formatting each pointer selection takes.
+    pub matching: Option<SpanProperties>,
+    /// The visible ranges of the misspelled words, and the text and
+    /// dictionary they were found for.
+    pub spell_marks: Vec<(usize, usize)>,
+    pub(super) spell_key: String,
+    /// Words Ignore All took off the marks while this text is edited.
+    pub(super) spell_ignored: Vec<String>,
+    /// The misspelled word the right-click menu was opened on.
+    pub(super) spell_word: Option<(usize, usize)>,
+    /// The tag AutoStack or an automatic list left, and whether its menu
+    /// is open.
+    pub smart_tag: Option<context_menu::SmartTag>,
+    pub smart_tag_open: bool,
+    /// The list tag's Remove ran: its Redo puts the list back.
+    pub(super) list_tag_removed: bool,
+    /// The right-click menu while it is open.
+    pub context_menu: Option<context_menu::EditorContextMenu>,
 }
 
 impl MTextEditorState {
     pub fn new(pos: DVec3, initial: &str, height: f64, editing: Option<Handle>) -> Self {
+        static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
+            suspends_ortho: false,
+            opened: OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pos,
             content: text_editor::Content::with_text(initial),
-            doc: parse_mtext(initial, true),
+            doc: raw_edit::parsed(initial),
             height: format!("{:.4}", height)
                 .trim_end_matches('0')
                 .trim_end_matches('.')
                 .to_string(),
+            height_opened: height,
+            height_dirty: false,
             style: "Standard".to_string(),
             font: String::new(),
             color_aci: 256,
             oblique: "0".to_string(),
             width: "1".to_string(),
             char_space: "0".to_string(),
+            object_style: Default::default(),
+            object_color: None,
             preview_wires: Vec::new(),
             show_preview: true,
-            color_picker_open: false,
+            color_list_open: None,
+            font_picker: Default::default(),
+            menu: None,
+            fraction: None,
+            new_style_name: String::new(),
+            field_host: None,
+            cell_operands: Vec::new(),
+            cell_operands_text: String::new(),
+            mask_draft: None,
+            direction: None,
+            typing_format: Default::default(),
             glyph_boxes: Vec::new(),
             sel: None,
+            span_input: None,
             sel_anchor: 0,
             caret: 0,
             caret_blink_on: true,
             attachment: AttachmentPoint::TopLeft,
             line_spacing: 1.0,
+            line_spacing_style: Default::default(),
+            line_spacing_draft: None,
+            rotation: "0".to_string(),
+            rotation_dirty: false,
+            rotation_plane_supported: true,
+            opened_rotation: 0.0,
+            axes: [DVec3::X, DVec3::Y],
             // Default box ~20 characters wide; overwritten with the entity's
             // own width when editing an existing MText.
             rect_width: (height * 20.0).max(1.0),
+            keep_width: false,
+            hug_text: false,
+            joins_run: None,
+            rect_width_draft: None,
+            box_dragging: false,
+            height_dragging: false,
+            rect_height: "0".to_string(),
+            annotative: false,
+            column_type: 0,
+            column_count: "2".to_string(),
+            column_auto_height: false,
+            column_flow_reversed: false,
+            column_width: (height * 10.0).to_string(),
+            column_gutter: (height * 5.0).to_string(),
+            paragraph_first_indent: "0".to_string(),
+            paragraph_left_indent: "0".to_string(),
+            paragraph_right_indent: "0".to_string(),
+            paragraph_space_before: "0".to_string(),
+            paragraph_space_after: "0".to_string(),
+            find_text: String::new(),
+            replace_text: String::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
             editing,
             screen_anchor: iced::Point::new(60.0, 90.0),
+            toolbar_offset: iced::Vector::ZERO,
+            toolbar_drag_last: None,
+            toolbar_dragging: false,
+            ruler: true,
+            auto_caps: false,
+            matching: None,
+            spell_marks: Vec::new(),
+            spell_key: String::new(),
+            spell_ignored: Vec::new(),
+            spell_word: None,
+            smart_tag: None,
+            smart_tag_open: false,
+            list_tag_removed: false,
+            context_menu: None,
             original: None,
+            hidden_source_tab: None,
+        }
+    }
+
+    /// What the `field` input shows: the value typed for the current
+    /// selection, else the whole text's `base`.
+    pub fn span_field<'a>(&'a self, field: &str, base: &'a str) -> &'a str {
+        match &self.span_input {
+            Some((sel, typed, value)) if Some(*sel) == self.sel && *typed == field => value,
+            _ => base,
         }
     }
 
     pub fn height_value(&self) -> f64 {
-        self.height.trim().parse::<f64>().ok().filter(|h| *h > 0.0).unwrap_or(0.25)
+        if !self.height_dirty && self.height_opened > 0.0 {
+            return self.height_opened;
+        }
+        typed::length(&self.height)
+            .filter(|h| *h > 0.0)
+            .unwrap_or(0.25)
     }
 
     /// Pixels per drawing unit used by the editor preview. The dominant glyph
@@ -191,7 +404,7 @@ impl MTextEditorState {
         let unit = if heights.is_empty() {
             self.height_value() as f32
         } else {
-            heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            heights.sort_by(|a, b| a.total_cmp(b));
             let (mut best_height, mut best_count, mut index) = (heights[0], 0usize, 0usize);
             while index < heights.len() {
                 let mut end = index;
@@ -209,55 +422,6 @@ impl MTextEditorState {
         (super::view::overlay::MTEXT_PREVIEW_EM_PX / unit.max(1e-6)).clamp(1e-4, 1e6)
     }
 
-    /// Fold the toolbar's global defaults (font / colour / oblique / width /
-    /// char-spacing) onto every span that does not already override them. This
-    /// replaces the old hand-built `\f;\C;…` prefix so the value is produced
-    /// purely by acadrust's `to_mtext_string`.
-    fn apply_globals(&self, doc: &mut MTextDocument) {
-        let font = self.font.trim();
-        let color =
-            (self.color_aci != 256 && self.color_aci != 0).then(|| MTextColor::Index(self.color_aci));
-        let oblique = parse_non_default(&self.oblique, 0.0);
-        let width = parse_non_default(&self.width, 1.0);
-        let tracking = parse_non_default(&self.char_space, 0.0);
-        for para in &mut doc.paragraphs {
-            for span in &mut para.spans {
-                let p = &mut span.properties;
-                if !font.is_empty() && p.font.is_none() {
-                    p.font = Some(MTextFont::from_name(font));
-                }
-                if p.color.is_none() && p.color_rgb.is_none() {
-                    if let Some(ref c) = color {
-                        p.color = Some(c.clone());
-                    }
-                }
-                if p.oblique_angle.is_none() {
-                    p.oblique_angle = oblique;
-                }
-                if p.width_factor.is_none() {
-                    p.width_factor = width;
-                }
-                if p.tracking.is_none() {
-                    p.tracking = tracking;
-                }
-            }
-        }
-    }
-
-    /// The committed / previewed MText value: the structured body with the
-    /// global toolbar defaults folded in, serialized by acadrust.
-    fn folded_value(&self) -> String {
-        let raw = self.content.text();
-        let mut doc = parse_mtext(&raw, true);
-        // parse_mtext drops a trailing empty paragraph; restore it so Enter at
-        // the end keeps its new (empty) line.
-        if content_has_trailing_break(&raw) {
-            doc.paragraphs.push(MTextParagraph::new());
-        }
-        self.apply_globals(&mut doc);
-        doc.to_mtext_string()
-    }
-
     /// Build the MText entity from the current editor state for preview/commit.
     ///
     /// Starts from the original entity (when editing one) so fields the toolbar
@@ -267,25 +431,68 @@ impl MTextEditorState {
     /// columns the moment it was edited.
     pub fn build_mtext(&self) -> MText {
         let mut mt = self.original.clone().unwrap_or_default();
-        mt.value = self.folded_value();
+        mt.value = self.content.text();
         mt.insertion_point = Vector3::new(self.pos.x, self.pos.y, self.pos.z);
         mt.height = self.height_value();
-        mt.rectangle_width = self.rect_width;
+        mt.rectangle_width = if self.hug_text && !self.keep_width {
+            0.0
+        } else {
+            self.rect_width
+        };
         mt.attachment_point = self.attachment;
-        mt.line_spacing_factor = self.line_spacing as f64;
+        mt.line_spacing_factor = self.line_spacing;
+        mt.line_spacing_style = self.line_spacing_style;
         mt.style = self.style.clone();
+        mt.is_annotative = self.annotative;
+        if let Some(color) = self.object_color {
+            mt.common.color = color;
+        }
+        self.patch_rotation(&mut mt);
+        self.apply_entity_options(&mut mt);
+        let rectangle_height = typed::length(&self.rect_height).unwrap_or(0.0);
+        mt.rectangle_height = (rectangle_height > 0.0).then_some(rectangle_height);
+        mt.column_data.column_type = self.column_type;
+        if self.column_type == 0 {
+            mt.column_data.column_count = 0;
+            mt.column_data.heights.clear();
+        } else {
+            mt.column_data.column_count = crate::entities::text_support::clamp_mtext_column_count(
+                typed::count(&self.column_count)
+                    .filter(|count| *count > 0)
+                    .map_or(1, |count| i32::try_from(count).unwrap_or(i32::MAX)),
+            );
+            mt.column_data.auto_height = self.column_auto_height;
+            mt.column_data.flow_reversed = self.column_flow_reversed;
+            if let Some(width) = typed::length(&self.column_width) {
+                if width > 0.0 {
+                    mt.column_data.width = width;
+                }
+            }
+            if let Some(gutter) = typed::length(&self.column_gutter) {
+                if gutter >= 0.0 {
+                    mt.column_data.gutter = gutter;
+                }
+            }
+            // Manual columns of their own heights keep them while the column
+            // settings and the box height stay as they were opened.
+            let settings_kept = self.original.as_ref().is_some_and(|m| {
+                m.column_data.column_type == mt.column_data.column_type
+                    && m.column_data.column_count == mt.column_data.column_count
+                    && m.column_data.auto_height == mt.column_data.auto_height
+                    && m.rectangle_height == mt.rectangle_height
+            });
+            if !self.column_auto_height && rectangle_height > 0.0 && !settings_kept {
+                mt.column_data.heights =
+                    vec![rectangle_height; mt.column_data.column_count as usize];
+            }
+            // Without a width the text keeps a column only if it was given one.
+            let width = mt.rectangle_width;
+            let column = self.original.as_ref().map(|m| m.column_data.width);
+            if width > 0.0 || column == Some(mt.column_data.width) {
+                crate::entities::mtext::set_width(&mut mt, width);
+            }
+        }
         mt
-    }
-}
-
-/// Parse a numeric field, returning `Some(v)` only when it differs from the
-/// control's default (so unchanged fields emit no inline code).
-fn parse_non_default(s: &str, default: f64) -> Option<f64> {
-    let v = s.trim().parse::<f64>().ok()?;
-    if (v - default).abs() < 1e-9 {
-        None
-    } else {
-        Some(v)
     }
 }
 
@@ -315,18 +522,13 @@ enum Cell {
     },
 }
 
-impl Cell {
-    fn is_stack_cont(&self) -> bool {
-        matches!(self, Cell::Stack { head: false, .. })
-    }
-}
-
 /// The flattened `num<sep>den` glyphs of a stacking span, in reading order.
 fn flatten_stack(st: &StackingData) -> String {
     let sep = match st.stacking_type {
         StackingType::Limit => '^',
         StackingType::Diagonal => '#',
         StackingType::Horizontal => '/',
+        StackingType::Decimal => '~',
     };
     let mut flat = st.numerator.clone();
     if !st.denominator.is_empty() {
@@ -369,6 +571,7 @@ fn doc_to_cells(doc: &MTextDocument) -> Vec<Cell> {
 
 /// The first paragraph's properties (the para-0 default not carried by any
 /// `Break`), or the default for an empty document.
+#[cfg(test)]
 fn doc_para0(doc: &MTextDocument) -> ParagraphProperties {
     doc.paragraphs
         .first()
@@ -395,7 +598,9 @@ fn cells_to_doc(para0: &ParagraphProperties, cells: &[Cell]) -> MTextDocument {
             }
             Cell::Char(ch, props) => match para.spans.last_mut() {
                 Some(s) if s.stacking.is_none() && &s.properties == props => s.text.push(*ch),
-                _ => para.spans.push(MTextSpan::new(ch.to_string(), props.clone())),
+                _ => para
+                    .spans
+                    .push(MTextSpan::new(ch.to_string(), props.clone())),
             },
             Cell::Stack { data, props, head } => {
                 if *head {
@@ -408,68 +613,6 @@ fn cells_to_doc(para0: &ParagraphProperties, cells: &[Cell]) -> MTextDocument {
     }
     doc.paragraphs.push(para);
     doc
-}
-
-/// The paragraph properties in force at flat index `caret` — the last `Break`
-/// before it, or the para-0 default. Used so a newly inserted break clones the
-/// current paragraph's properties.
-fn para_props_at(para0: &ParagraphProperties, cells: &[Cell], caret: usize) -> ParagraphProperties {
-    let mut props = para0.clone();
-    for cell in cells.iter().take(caret) {
-        if let Cell::Break(p, _) = cell {
-            props = p.clone();
-        }
-    }
-    props
-}
-
-/// Turn an inserted string (which may carry `\P` breaks) into cells, tagging
-/// every plain char with `span_props` and every break with `para_props`.
-fn str_to_cells(s: &str, span_props: &SpanProperties, para_props: &ParagraphProperties) -> Vec<Cell> {
-    let mut cells = Vec::new();
-    for (i, seg) in s.split("\\P").enumerate() {
-        if i > 0 {
-            // A typed / pasted break is a plain `\P`; the editor offers no way to
-            // insert a column break, so existing `\N`s are the only columnar ones.
-            cells.push(Cell::Break(para_props.clone(), false));
-        }
-        for ch in seg.chars() {
-            cells.push(Cell::Char(ch, span_props.clone()));
-        }
-    }
-    cells
-}
-
-/// Properties newly-typed text at `caret` inherits — the cell to its left, or
-/// the default at the start of a paragraph / document.
-fn insert_props(cells: &[Cell], caret: usize) -> SpanProperties {
-    match caret.checked_sub(1).and_then(|i| cells.get(i)) {
-        Some(Cell::Char(_, p)) | Some(Cell::Stack { props: p, .. }) => p.clone(),
-        _ => SpanProperties::default(),
-    }
-}
-
-/// Nudge an insertion index out of the interior of a stacking run (never split
-/// a fraction): step forward past any continuation cells.
-fn clamp_insert(cells: &[Cell], mut caret: usize) -> usize {
-    while caret < cells.len() && cells[caret].is_stack_cont() {
-        caret += 1;
-    }
-    caret
-}
-
-/// True when the serialized MText value ends with a hard paragraph break —
-/// i.e. a trailing empty paragraph, which `parse_mtext` drops. `to_mtext_string`
-/// wraps multi-paragraph output in `{…}`, so strip a trailing `}` first, then
-/// require an ODD run of backslashes before a final `P` (an even run is an
-/// escaped literal `\\`, not the `\P` break code).
-fn content_has_trailing_break(raw: &str) -> bool {
-    let s = raw.trim_end();
-    let s = s.strip_suffix('}').unwrap_or(s);
-    match s.strip_suffix('P') {
-        Some(rest) => rest.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1,
-        None => false,
-    }
 }
 
 /// Character class for double-click word selection: a word run, a whitespace
@@ -514,29 +657,74 @@ fn word_range(cells: &[Cell], off: usize) -> (usize, usize) {
     (a, b)
 }
 
-/// Delete cells `[a, b)`, first widening the range so it never cuts a stacking
-/// run in half. Returns the (possibly widened) start index — the new caret.
-fn cells_delete_range(cells: &mut Vec<Cell>, mut a: usize, mut b: usize) -> usize {
-    let n = cells.len();
-    a = a.min(n);
-    b = b.clamp(a, n);
-    // Never start inside a stacking run — back up to its head cell.
-    while a < cells.len() && cells[a].is_stack_cont() {
-        a -= 1;
-    }
-    // ...and never stop inside one — extend to the run's end.
-    while b < cells.len() && cells[b].is_stack_cont() {
-        b += 1;
-    }
-    cells.drain(a..b);
-    a
-}
-
-
 // ── App-side editor driver ──────────────────────────────────────────────────
 
 use crate::scene::convert::tessellate;
 use crate::scene::model::wire_model::WireModel;
+use crate::ui::messages::MTextMsg;
+
+/// Where the caret at `caret` stands: its x, as the preview draws it (the
+/// leading edge of the cell after it, or the trailing edge of the cell before
+/// it), the baseline of its line and the height of that cell.
+fn caret_anchor(
+    boxes: &[crate::entities::text_support::GlyphBox],
+    caret: usize,
+) -> Option<(f32, f32, f32)> {
+    boxes
+        .iter()
+        .find(|item| item.vis == caret)
+        .map(|item| {
+            (
+                (if item.is_rtl { item.xmax } else { item.xmin }),
+                item.baseline,
+                item.ymax - item.ymin,
+            )
+        })
+        .or_else(|| {
+            caret.checked_sub(1).and_then(|previous| {
+                boxes.iter().find(|item| item.vis == previous).map(|item| {
+                    (
+                        (if item.is_rtl { item.xmin } else { item.xmax }),
+                        item.baseline,
+                        item.ymax - item.ymin,
+                    )
+                })
+            })
+        })
+        .or_else(|| {
+            boxes.first().map(|item| {
+                (
+                    (if item.is_rtl { item.xmax } else { item.xmin }),
+                    item.baseline,
+                    item.ymax - item.ymin,
+                )
+            })
+        })
+}
+
+/// The caret at the start (`end` false) or the end of the caret's line.
+fn line_edge_caret(
+    boxes: &[crate::entities::text_support::GlyphBox],
+    caret: usize,
+    visible_count: usize,
+    end: bool,
+) -> usize {
+    let Some((_, anchor_y, height)) = caret_anchor(boxes, caret) else {
+        return caret.min(visible_count);
+    };
+    let line_epsilon = (height * 0.15).max(1e-5);
+    let line = boxes
+        .iter()
+        .filter(|item| (item.baseline - anchor_y).abs() <= line_epsilon);
+    let edge = if end {
+        // A zero-width slot (an empty line's start) is the caret place itself.
+        line.map(|item| item.vis + usize::from(item.xmax > item.xmin))
+            .max()
+    } else {
+        line.map(|item| item.vis).min()
+    };
+    edge.unwrap_or(caret).min(visible_count)
+}
 
 fn vertical_caret_target(
     boxes: &[crate::entities::text_support::GlyphBox],
@@ -547,30 +735,16 @@ fn vertical_caret_target(
     if boxes.is_empty() || direction == 0 {
         return caret.min(visible_count);
     }
-
-    let anchor = boxes
-        .iter()
-        .find(|item| item.vis == caret)
-        .map(|item| (item.xmin, item.ymin, item.ymax))
-        .or_else(|| {
-            caret.checked_sub(1).and_then(|previous| {
-                boxes
-                    .iter()
-                    .find(|item| item.vis == previous)
-                    .map(|item| (item.xmax, item.ymin, item.ymax))
-            })
-        })
-        .or_else(|| boxes.first().map(|item| (item.xmin, item.ymin, item.ymax)));
-    let Some((anchor_x, anchor_y, anchor_top)) = anchor else {
+    let Some((anchor_x, anchor_y, height)) = caret_anchor(boxes, caret) else {
         return caret.min(visible_count);
     };
 
     let sign = f32::from(direction.signum());
-    let line_epsilon = ((anchor_top - anchor_y).abs() * 0.15).max(1e-5);
+    let line_epsilon = (height * 0.15).max(1e-5);
     let nearest_line = boxes
         .iter()
         .filter_map(|item| {
-            let distance = (item.ymin - anchor_y) * sign;
+            let distance = (item.baseline - anchor_y) * sign;
             (distance > line_epsilon).then_some(distance)
         })
         .fold(f32::INFINITY, f32::min);
@@ -581,7 +755,7 @@ fn vertical_caret_target(
     let line_tolerance = line_epsilon.max(nearest_line * 0.15);
     let mut best = (f32::INFINITY, caret.min(visible_count));
     for item in boxes {
-        let distance = (item.ymin - anchor_y) * sign;
+        let distance = (item.baseline - anchor_y) * sign;
         if (distance - nearest_line).abs() > line_tolerance {
             continue;
         }
@@ -595,7 +769,46 @@ fn vertical_caret_target(
     best.1
 }
 
+fn seed_mtext_state(state: &mut MTextEditorState, m: &MText) {
+    state.attachment = m.attachment_point;
+    state.line_spacing = m.line_spacing_factor;
+    state.line_spacing_style = m.line_spacing_style;
+    state.opened_rotation = crate::entities::mtext_plane::reading_angle(m);
+    let plane = crate::entities::mtext_plane::own_plane(m).unwrap_or_default();
+    state.axes = [plane.x, plane.y];
+    let degrees = format!("{:.6}", state.opened_rotation.to_degrees());
+    state.rotation = degrees
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string();
+    state.rect_width = crate::entities::mtext::defined_width(m);
+    state.rect_height = m.rectangle_height.unwrap_or(0.0).max(0.0).to_string();
+    state.annotative = m.is_annotative;
+    state.column_type = m.column_data.column_type;
+    state.column_count =
+        crate::entities::text_support::clamp_mtext_column_count(m.column_data.column_count)
+            .to_string();
+    state.column_auto_height = m.column_data.auto_height;
+    state.column_flow_reversed = m.column_data.flow_reversed;
+    state.column_width = m.column_data.width.max(0.0).to_string();
+    state.column_gutter = m.column_data.gutter.max(0.0).to_string();
+    if !m.style.trim().is_empty() {
+        state.style = m.style.clone();
+    }
+    state.original = Some(m.clone());
+}
+
 impl super::OpenCADStudio {
+    pub(in crate::app) fn mtext_suspends_ortho(&self) -> bool {
+        self.tabs.get(self.active_tab).and_then(|tab| tab.active_cmd.as_ref())
+            .is_some_and(|command| command.name() == "MTEXT")
+            || self.mtext_editor.as_ref().is_some_and(|editor| editor.suspends_ortho)
+    }
+
+    pub(in crate::app) fn effective_ortho_mode(&self) -> bool {
+        self.drafting_settings.ortho_mode && !self.mtext_suspends_ortho()
+    }
+
     /// Open the in-place editor for a new (`handle = None`) or existing MText.
     /// Open the rich MText editor for a new or existing MText / MultiLeader.
     /// The committed slot is chosen by the edited entity's type.
@@ -605,41 +818,67 @@ impl super::OpenCADStudio {
         handle: Option<Handle>,
         initial: &str,
         height: f64,
+        template: Option<MText>,
     ) {
+        if handle.is_some_and(|h| self.tabs[self.active_tab].scene.is_layer_locked(h)) {
+            return;
+        }
+        if self.mtext_editor.is_some() {
+            self.mtext_cancel();
+        }
         let mut state = MTextEditorState::new(pos, initial, height, handle);
-        if let Some(p) = self.tabs[self.active_tab].scene.selection.borrow().last_move_pos {
+        if let Some(p) = self.tabs[self.active_tab]
+            .scene
+            .selection
+            .borrow()
+            .input
+            .last_move_pos
+        {
             state.screen_anchor = p;
         }
         // Seed attachment / line-spacing / box width from the entity being edited.
+        let has_template = template.is_some();
         if let Some(h) = handle {
-            match self.tabs[self.active_tab].scene.document.get_entity(h) {
+            match self.tabs[self.active_tab].scene.session.document.get_entity(h) {
                 Some(EntityType::MText(m)) => {
-                    state.attachment = m.attachment_point;
-                    state.line_spacing = m.line_spacing_factor as f32;
-                    if !m.style.trim().is_empty() {
-                        state.style = m.style.clone();
-                    }
-                    if m.rectangle_width > 0.0 {
-                        state.rect_width = m.rectangle_width;
-                    }
-                    // Keep the whole entity so `build_mtext` preserves the fields
-                    // the toolbar can't edit (columns, rotation, background…).
-                    state.original = Some(m.clone());
+                    seed_mtext_state(&mut state, m);
+                    // Native fields located in the value: the text around
+                    // them becomes editable, the fields stay atomic.
+                    let doc = &self.tabs[self.active_tab].scene.session.document;
+                    state.field_host = raw_field::FieldHost::locate(doc, h, initial);
                 }
                 Some(EntityType::MultiLeader(ml)) => {
-                    state.line_spacing = ml.context.line_spacing_factor as f32;
-                    if ml.context.text_width > 0.0 {
+                    state.line_spacing = ml.context.line_spacing_factor;
+                    state.line_spacing_style = ml.context.line_spacing_style;
+                    // A multileader without a width keeps none until one is set.
+                    state.keep_width = ml.context.text_width > 0.0;
+                    state.hug_text = true;
+                    if state.keep_width {
                         state.rect_width = ml.context.text_width;
                     }
+                    state.opened_rotation = crate::entities::multileader_text::reading_angle(ml);
+                    let plane = crate::entities::multileader_plane::coordinates_of(ml);
+                    state.axes = [plane.x, plane.y];
+                    // The box grows from where the label is drawn the way its
+                    // attachment point says: a right-attached one lies to its left.
+                    let doc = &self.tabs[self.active_tab].scene.session.document;
+                    if let Some(text) = crate::entities::multileader_text::LeaderText::stored(ml, doc) {
+                        let placed = text.placed();
+                        state.pos = placed.in_the_drawing([placed.insertion[0], placed.insertion[1]]);
+                    }
+                    state.attachment = AttachmentPoint::from(ml.context.text_attachment_point as i16);
                 }
                 _ => {}
             }
+        } else if let Some(m) = template {
+            seed_mtext_state(&mut state, &m);
+            state.keep_width = m.rectangle_width > 0.0;
         } else {
             // New MText inherits the document's current text style (STYLE),
             // not the "Standard" default. See #92.
             let cur_style = self.tabs[self.active_tab]
                 .scene
-                .document
+                .session.document
                 .header
                 .current_text_style_name
                 .clone();
@@ -647,7 +886,29 @@ impl super::OpenCADStudio {
                 state.style = cur_style;
             }
         }
+        state.seed_object_values(&self.tabs[self.active_tab].scene.session.document);
+        // The Font field marks a missing font before the list is opened.
+        state
+            .font_picker
+            .refresh(&self.tabs[self.active_tab].scene.session.document, true);
+        // A rotation typed for a new text turns about the working plane's Z,
+        // supported only where that is the drawing's.
+        if handle.is_none() && self.tabs[self.active_tab].editing_model_space() {
+            let plane = self.tabs[self.active_tab].ucs_xform().working_plane();
+            state.rotation_plane_supported = plane.z.abs_diff_eq(DVec3::Z, 1e-12);
+            state.axes = [plane.x, plane.y];
+        }
+        // Render the draft instead of the original MTEXT so the original
+        // doesn't show through the translucent editor or duplicate its text.
+        if let Some(h) = handle.filter(|&h| matches!(
+            self.tabs[self.active_tab].scene.session.document.get_entity(h), Some(EntityType::MText(_))
+        )) {
+            state.hidden_source_tab = Some(self.tabs[self.active_tab].id);
+            self.tabs[self.active_tab].scene.set_mtext_editor_hidden(Some(h));
+        }
+        self.clear_navigation_hover(self.active_tab);
         self.mtext_editor = Some(state);
+        self.refresh_selected_grips();
         // Open centred at the editor's natural size: it renders through the
         // shared modal frame, which `modal_offset` positions and `modal_resize`
         // grows (both draggable, so reset on open).
@@ -656,10 +917,11 @@ impl super::OpenCADStudio {
         // The preview uses a fixed on-screen text size. Therefore the initial
         // wrap width is the drawing-unit span that exactly reaches the right
         // edge of the editor, placing both ruler and slider at their maximum.
-        if handle.is_none() {
-            let initial_width = self.mtext_editor.as_ref().map(|ed| {
-                super::view::overlay::MTEXT_EDITOR_WRITING_WIDTH / ed.preview_scale()
-            });
+        if handle.is_none() && !has_template {
+            let initial_width = self
+                .mtext_editor
+                .as_ref()
+                .map(|ed| super::view::overlay::MTEXT_EDITOR_WRITING_WIDTH / ed.preview_scale());
             if let (Some(ed), Some(width)) = (self.mtext_editor.as_mut(), initial_width) {
                 ed.rect_width = f64::from(width.max(1e-6));
             }
@@ -679,19 +941,25 @@ impl super::OpenCADStudio {
     /// never on the drawing canvas).
     pub(super) fn rebuild_mtext_preview(&mut self) {
         let i = self.active_tab;
-        let Some(ed) = self.mtext_editor.as_ref() else { return };
+        let Some(ed) = self.mtext_editor.as_ref() else {
+            return;
+        };
         let mut mt = ed.build_mtext();
+        let editor_doc = raw_edit::editor_document(&ed.content.text());
         // A trailing empty paragraph (a fresh line after Enter) is dropped by the
         // layout's parser, so it emits no caret box there and the caret would be
         // invisible on that line. Inject a space into the PREVIEW value only
         // (never committed) so the layout lays the line out and the caret gets a
-        // box on it. Keyed off the current content — `ed.doc` is only re-synced
-        // further down in this function, so it is still stale here.
-        if content_has_trailing_break(&ed.content.text()) {
-            match mt.value.rfind('}') {
-                Some(pos) => mt.value.insert(pos, ' '),
-                None => mt.value.push(' '),
-            }
+        // box on it.
+        if editor_doc.paragraphs.len() > 1
+            && editor_doc.paragraphs.last().is_some_and(|p| {
+                p.spans
+                    .iter()
+                    .all(|s| s.text.is_empty() && s.stacking.is_none())
+            })
+        {
+            let at = raw_adapter::SourceIndex::new(&mt.value).tail_boundary();
+            mt.value.insert(at, ' ');
         }
         // Lay the preview out at the origin, not at the entity's real insertion.
         // The panel fits the strokes to its own box and never places them on the
@@ -701,15 +969,43 @@ impl super::OpenCADStudio {
         // catastrophic cancellation. Insertion is a pure translation, so zeroing
         // it keeps the layout's shape, wrapping and alignment identical.
         mt.insertion_point = Vector3::new(0.0, 0.0, 0.0);
-        let entity = EntityType::MText(mt.clone());
-        let anno = self.tabs[i].scene.annotation_scale;
-        let bg = self.tabs[i].scene.bg_color;
-        let wires: Vec<WireModel> = tessellate::tessellate(
-            &self.tabs[i].scene.document,
+        // The preview reads upright: the glyph boxes the caret and the
+        // selection use are laid out unrotated, so the strokes must be too.
+        mt.rotation = 0.0;
+        mt.dwg_x_direction = None;
+        mt.normal = Vector3::new(0.0, 0.0, 1.0);
+        let entity = EntityType::MText(Box::new(mt.clone()));
+        let anno = 1.0;
+        // The editor shows the strokes over what is really behind it: the
+        // sheet in a paper layout, the model background otherwise. A text
+        // being edited, or one with a colour of its own, takes the colour the
+        // drawing gives it. New text and table cells take the default ink:
+        // the layer they go on is not known here.
+        let scene = &self.tabs[i].scene;
+        let bg = scene.current_bg();
+        let contrast = tessellate::text_contrast_background(&entity, bg);
+        let as_cell = self.table_edit_ui.table_cell_editor.is_some();
+        let is_stored = ed.editing.is_some() && ed.original.is_some();
+        let has_color = !matches!(
+            mt.common.color,
+            document::types::Color::ByLayer | document::types::Color::ByBlock
+        );
+        let ink = if !as_cell && (is_stored || has_color) {
+            crate::scene::view::render::render_style_for_common_viewport(
+                &scene.session.document,
+                &mt.common,
+                scene.session.active_viewport,
+            )
+            .0
+        } else {
+            preview_ink(contrast)
+        };
+        let mut wires: Vec<WireModel> = crate::entities::mtext::laid_out_as_cell_text(as_cell, || crate::entities::mtext::laid_out_for_editor(|| tessellate::tessellate(
+            &self.tabs[i].scene.session.document,
             ed.editing.unwrap_or(Handle::new(1)),
             &entity,
             false,
-            [0.92, 0.92, 0.92, 1.0],
+            ink,
             0.0,
             [0.0; 8],
             1.0,
@@ -720,336 +1016,279 @@ impl super::OpenCADStudio {
             // Editor preview draws on a 2D canvas with no SDF shader — force the
             // glyph outline strokes so the text is visible (#308).
             true,
-        );
+            self.tabs[i].scene.display_settings.display_options,
+        )));
+        // Inline colour 7 (pure white or black) swaps like it does on the
+        // drawing; other colours stay as authored.
+        // The text swaps against its background mask when it has one; the mask,
+        // which is only a fill and comes first, keeps its own colour.
+        let mask = tessellate::explicit_mtext_background(&entity)
+            .and_then(|_| wires.iter().position(|wire| wire.points.is_empty()));
+        for (at, wire) in wires.iter_mut().enumerate() {
+            if Some(at) != mask {
+                wire.color = crate::scene::view::render::adapt_to_bg(wire.color, contrast);
+            }
+        }
         // Per-character boxes share the preview wires' absolute coordinate frame.
-        let boxes = crate::entities::mtext::glyph_boxes(&mt, &self.tabs[i].scene.document);
+        let boxes = crate::entities::mtext::laid_out_as_cell_text(as_cell, || {
+            crate::entities::mtext::glyph_boxes(&mt, &self.tabs[i].scene.session.document)
+        });
         if let Some(ed) = self.mtext_editor.as_mut() {
             ed.preview_wires = wires;
             ed.glyph_boxes = boxes;
             // Re-sync the structured doc from the (authoritative) content — the
-            // single sync point, since every edit path ends in a rebuild.
-            // `parse_mtext` drops a trailing empty paragraph, so restore it when
-            // the content ends in a hard break, else Enter at the end would lose
-            // the new line.
-            let raw = ed.content.text();
-            let mut d = parse_mtext(&raw, true);
-            if content_has_trailing_break(&raw) {
-                d.paragraphs.push(MTextParagraph::new());
-            }
-            ed.doc = d;
+            // single sync point, since every edit path ends in a rebuild. It
+            // keeps a final empty paragraph, so Enter at the end keeps its line.
+            ed.doc = editor_doc;
         }
     }
 
-    /// Splice text around the preview selection (visible-char range) in the
-    /// raw value. `case` optionally transforms the selected slice. Returns
-    /// true when a preview selection was present and applied.
+    pub(super) fn mtext_apply_span_number(&mut self, field: &'static str, value: String) {
+        // The height is a size in the drawing's unit, the oblique angle is in
+        // degrees, the width and tracking are factors.
+        let number = match field {
+            "height" => typed::length(&value).filter(|n| *n > 0.0),
+            "width" => typed::factor(&value).filter(|n| *n > 0.0),
+            "oblique" => typed::degrees(&value).filter(|n| (-85.0..=85.0).contains(n)),
+            "tracking" => typed::factor(&value),
+            _ => None,
+        };
+        let has_selection = self
+            .mtext_editor
+            .as_ref()
+            .and_then(|editor| editor.sel)
+            .is_some_and(|(start, end)| start < end);
+        if field == "width" && !has_selection {
+            self.mtext_object_width(value);
+            return;
+        }
+        if matches!(field, "oblique" | "tracking") && !has_selection {
+            self.mtext_object_number(field, value, number);
+            return;
+        }
+        if let Some(ed) = self.mtext_editor.as_mut() {
+            // The field shows what is typed, an empty or half-typed value
+            // included, with or without a selection (#2194).
+            if has_selection {
+                ed.span_input = ed.sel.map(|sel| (sel, field, value));
+            } else if field == "height" {
+                ed.record_undo();
+                ed.height = value;
+                ed.height_dirty = true;
+            }
+        }
+        match (has_selection, number) {
+            (true, Some(number)) => self.raw_span_number(field, number),
+            _ => self.rebuild_mtext_preview(),
+        }
+    }
+
+    pub(super) fn mtext_apply_paragraph_number(&mut self, field: ParaNumber, value: String) {
+        // The text stores indents and spacing in text heights: a factor. The
+        // Paragraph window turns its distances into heights before it calls.
+        let Some(number) = typed::factor(&value) else {
+            return;
+        };
+        if let Some(ed) = self.mtext_editor.as_mut() {
+            match field {
+                ParaNumber::FirstIndent => ed.paragraph_first_indent = value,
+                ParaNumber::LeftIndent => ed.paragraph_left_indent = value,
+                ParaNumber::RightIndent => ed.paragraph_right_indent = value,
+                ParaNumber::SpaceBefore => ed.paragraph_space_before = value,
+                ParaNumber::SpaceAfter => ed.paragraph_space_after = value,
+            }
+        }
+        // Every paragraph the selection (or the caret) touches.
+        self.raw_paragraph_number(field, number);
+    }
+
+    pub(super) fn mtext_stack_selection(&mut self) {
+        self.mtext_stack();
+    }
+
+    /// Superscript (or subscript) the selection: a one-sided `^` stack.
+    pub(super) fn mtext_script_selection(&mut self, superscript: bool) {
+        self.mtext_script(if superscript {
+            Script::Super
+        } else {
+            Script::Sub
+        });
+    }
+
+    /// Remove the character formatting of the selection, or of the whole
+    /// text without one. Paragraph settings, fractions and fields stay.
+    pub(super) fn mtext_clear_formatting(&mut self) {
+        self.raw_clear_formatting();
+    }
+
+    pub(super) fn mtext_find_next(&mut self) {
+        if let Some(ed) = self.mtext_editor.as_mut() {
+            ed.find_next();
+        }
+    }
+
+    pub(super) fn mtext_replace_next(&mut self) {
+        let replacement = self
+            .mtext_editor
+            .as_ref()
+            .map(|editor| editor.replace_text.clone())
+            .unwrap_or_default();
+        let matches = self.mtext_editor.as_ref().is_some_and(|editor| {
+            let Some((start, end)) = editor.sel.filter(|(start, end)| start < end) else {
+                return false;
+            };
+            let cells = doc_to_cells(&editor.doc);
+            cells_to_doc(
+                &ParagraphProperties::default(),
+                &cells[start.min(cells.len())..end.min(cells.len())],
+            )
+            .to_plain_text()
+                == editor.find_text
+        });
+        if matches {
+            self.mtext_type(&replacement);
+        }
+        self.mtext_find_next();
+    }
+
+    pub(super) fn mtext_replace_all(&mut self) {
+        self.raw_replace_all();
+    }
+
     /// Toggle a character format over the preview selection, on the structured
     /// span properties. The stroke-font renderer has no true bold, so Bold
     /// switches the run to the heavier "Gothic" face; Italic applies a 15°
     /// oblique; underline / overline / strike flip the stroke flags; case
     /// rewrites the glyphs. All are true ON/OFF toggles.
     pub(super) fn mtext_apply_fmt(&mut self, kind: MTextFmt) {
-        // Does every span-carrying cell in the range satisfy `get`?
-        fn all_have(cells: &[Cell], get: impl Fn(&SpanProperties) -> bool) -> bool {
-            cells.iter().all(|c| match c {
-                Cell::Char(_, p) | Cell::Stack { props: p, .. } => get(p),
-                Cell::Break(..) => true,
+        if matches!(kind, MTextFmt::Uppercase | MTextFmt::Lowercase) {
+            self.raw_change_case(kind == MTextFmt::Uppercase);
+            return;
+        }
+        let face = self.format_face();
+        self.raw_format(kind, &face);
+    }
+
+    /// The face a bold run without its own font is stamped with, so the
+    /// bold flag has a name to ride on and still draws the same font.
+    pub(super) fn format_face(&self) -> String {
+        let doc = &self.tabs[self.active_tab].scene.session.document;
+        self.mtext_editor
+            .as_ref()
+            .map(|ed| {
+                if !ed.font.trim().is_empty() {
+                    ed.font.clone()
+                } else {
+                    // The family, not the style's bold / italic face of it.
+                    style_font_family(&ed.style, doc)
+                }
             })
-        }
-        // Apply `f` to every span-carrying cell's properties in the range.
-        fn each(cells: &mut [Cell], mut f: impl FnMut(&mut SpanProperties)) {
-            for c in cells {
-                match c {
-                    Cell::Char(_, p) | Cell::Stack { props: p, .. } => f(p),
-                    Cell::Break(..) => {}
-                }
-            }
-        }
-        // The effective font name to stamp on bold runs. `to_mtext_string` drops
-        // a font code whose name is empty, which would lose the bold flag on the
-        // round-trip; stamping the resolved style (or global) font keeps bold AND
-        // renders the same font, just with the wider bold pen.
-        let bold_font: String = if matches!(kind, MTextFmt::Bold) {
-            let doc = &self.tabs[self.active_tab].scene.document;
-            self.mtext_editor
-                .as_ref()
-                .map(|ed| {
-                    if !ed.font.trim().is_empty() {
-                        ed.font.clone()
-                    } else {
-                        crate::entities::text_support::resolve_text_style(&ed.style, doc)
-                            .font_name
-                    }
-                })
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        if let Some(ed) = self.mtext_editor.as_mut() {
-            let Some((a, b)) = ed.sel.filter(|&(a, b)| a < b) else {
-                return;
-            };
-            let para0 = doc_para0(&ed.doc);
-            let mut cells = doc_to_cells(&ed.doc);
-            let b = b.min(cells.len());
-            if a >= b {
-                return;
-            }
-            match kind {
-                MTextFmt::Underline => {
-                    let on = !all_have(&cells[a..b], |p| p.underline());
-                    each(&mut cells[a..b], |p| p.set_underline(on));
-                }
-                MTextFmt::Overline => {
-                    let on = !all_have(&cells[a..b], |p| p.overline());
-                    each(&mut cells[a..b], |p| p.set_overline(on));
-                }
-                MTextFmt::Strike => {
-                    let on = !all_have(&cells[a..b], |p| p.strikethrough());
-                    each(&mut cells[a..b], |p| p.set_strikethrough(on));
-                }
-                MTextFmt::Italic => {
-                    // Italic is the editor's canonical 15° oblique. An imported
-                    // run may instead carry the font italic flag (`\f…|i1;`);
-                    // recognise that as italic too, and clear it on toggle so
-                    // the one canonical form is the oblique — otherwise an
-                    // imported italic run could never be switched off.
-                    let on = !all_have(&cells[a..b], |p| {
-                        p.oblique_angle == Some(15.0)
-                            || p.font.as_ref().is_some_and(|f| f.italic)
-                    });
-                    each(&mut cells[a..b], |p| {
-                        p.oblique_angle = on.then_some(15.0);
-                        if let Some(f) = p.font.as_mut() {
-                            f.italic = false;
-                        }
-                    });
-                }
-                MTextFmt::Bold => {
-                    // Real bold: set the font's bold flag (the SDF renderer bakes
-                    // a wider pen), keeping the run's font name + italic.
-                    let on = !all_have(&cells[a..b], |p| {
-                        p.font.as_ref().is_some_and(|f| f.bold)
-                    });
-                    each(&mut cells[a..b], |p| {
-                        let (name, italic) = p
-                            .font
-                            .as_ref()
-                            .map(|f| (f.name.clone(), f.italic))
-                            .unwrap_or_default();
-                        // Bold needs a non-empty name to serialize; stamp the
-                        // effective font when the run had none.
-                        let name = if name.trim().is_empty() {
-                            bold_font.clone()
-                        } else {
-                            name
-                        };
-                        p.font = if on {
-                            Some(MTextFont::with_flags(name, true, italic))
-                        } else if !italic && (name.is_empty() || name == bold_font) {
-                            None // bold was the only reason for the font override
-                        } else {
-                            Some(MTextFont::with_flags(name, false, italic))
-                        };
-                    });
-                }
-                MTextFmt::Uppercase | MTextFmt::Lowercase => {
-                    let up = kind == MTextFmt::Uppercase;
-                    for c in &mut cells[a..b] {
-                        if let Cell::Char(ch, _) = c {
-                            let mapped = if up {
-                                ch.to_uppercase().next()
-                            } else {
-                                ch.to_lowercase().next()
-                            };
-                            *ch = mapped.unwrap_or(*ch);
-                        }
-                    }
-                }
-            }
-            ed.content =
-                text_editor::Content::with_text(&cells_to_doc(&para0, &cells).to_mtext_string());
-            ed.sel = Some((a, b));
-            ed.caret = b;
-            ed.caret_blink_on = true;
-        }
-        self.rebuild_mtext_preview();
+            .unwrap_or_default()
     }
 
     /// Set the alignment of every paragraph the selection (or caret) touches.
     pub(super) fn mtext_apply_align(&mut self, align: ParaAlign) {
-        if let Some(ed) = self.mtext_editor.as_mut() {
-            let para0 = doc_para0(&ed.doc);
-            let cells = doc_to_cells(&ed.doc);
-            let (a, b) = ed
-                .sel
-                .filter(|&(a, b)| a < b)
-                .unwrap_or((ed.caret, ed.caret));
-            let a = a.min(cells.len());
-            let b = b.min(cells.len());
-            let want = Some(match align {
-                ParaAlign::Left => MTextParagraphAlignment::Left,
-                ParaAlign::Center => MTextParagraphAlignment::Center,
-                ParaAlign::Right => MTextParagraphAlignment::Right,
-                ParaAlign::Justify => MTextParagraphAlignment::Justified,
-            });
-            // Paragraph index of a cell = number of breaks before it.
-            let para_of =
-                |idx: usize| cells.iter().take(idx).filter(|c| matches!(c, Cell::Break(..))).count();
-            let last_cell = if b > a { b - 1 } else { a };
-            let first = para_of(a);
-            let last = para_of(last_cell);
-            let mut doc = cells_to_doc(&para0, &cells);
-            let end = last.min(doc.paragraphs.len().saturating_sub(1));
-            for p in first..=end {
-                doc.paragraphs[p].properties.alignment = want;
-            }
-            ed.content = text_editor::Content::with_text(&doc.to_mtext_string());
-            ed.caret_blink_on = true;
-        }
-        self.rebuild_mtext_preview();
+        self.raw_align(align);
     }
 
     // ── Caret editing directly on the preview ───────────────────────────────
 
-    /// Insert text (or replace the current selection) at the preview caret.
+    /// Insert text (or replace the current selection) at the preview caret,
+    /// patching the raw source in place (a line break goes in as `\P`).
     pub(super) fn mtext_type(&mut self, s: &str) {
-        // MTEXT stores a hard line break as the `\P` code. A literal newline —
-        // from Enter or a multi-line paste — is not a break to the layout (only
-        // the caret logic honours it), so the preview would stay on one line.
-        // Normalise every literal newline to `\P` so it breaks and the saved
-        // value stays standard (#308).
-        let normalized;
-        let s: &str = if s.contains(['\n', '\r']) {
-            normalized = s
-                .replace("\r\n", "\\P")
-                .replace('\n', "\\P")
-                .replace('\r', "\\P");
-            &normalized
-        } else {
-            s
-        };
         if let Some(ed) = self.mtext_editor.as_mut() {
-            // Edit the structured document as a flat cell list, then serialize
-            // it back into the raw content the preview/commit still read.
-            let para0 = doc_para0(&ed.doc);
-            let mut cells = doc_to_cells(&ed.doc);
-            let count = cells.len();
-            let mut caret = match ed.sel {
-                Some((a, b)) if a < b && b <= count => cells_delete_range(&mut cells, a, b),
-                _ => ed.caret.min(count),
-            };
-            caret = clamp_insert(&cells, caret);
-            let props = insert_props(&cells, caret);
-            let para_props = para_props_at(&para0, &cells, caret);
-            let ins = str_to_cells(s, &props, &para_props);
-            let added = ins.len();
-            cells.splice(caret..caret, ins);
-            caret += added;
-            ed.content =
-                text_editor::Content::with_text(&cells_to_doc(&para0, &cells).to_mtext_string());
-            ed.caret = caret;
-            ed.sel = Some((caret, caret));
-            ed.sel_anchor = caret;
-            ed.caret_blink_on = true;
+            // A list tag stays while its item is typed on (measured); a
+            // paragraph break or a stack's next character takes a tag away.
+            if s == "\n" || !matches!(ed.smart_tag, Some(context_menu::SmartTag::List(_))) {
+                ed.smart_tag = None;
+            }
+            ed.smart_tag_open = false;
+            ed.list_tag_removed = false;
         }
-        self.rebuild_mtext_preview();
+        // Enter in a list item continues the list or leaves it.
+        if s == "\n" && self.mtext_list_enter() {
+            return;
+        }
+        // A tab after a marker that opens a paragraph makes a list item.
+        if s == "\t" && self.mtext_list_auto() {
+            return;
+        }
+        // All CAPS: letters typed come in upper case.
+        if self.mtext_editor.as_ref().is_some_and(|ed| ed.auto_caps) {
+            self.raw_type(&s.to_uppercase(), true);
+        } else {
+            self.raw_type(s, true);
+        }
+        // AutoStack: a space after `1/2` stacks it.
+        if s == " " {
+            self.mtext_autostack();
+        }
     }
 
     /// Delete the selection, or the visible character before the caret.
     pub(super) fn mtext_backspace(&mut self) {
-        if let Some(ed) = self.mtext_editor.as_mut() {
-            let para0 = doc_para0(&ed.doc);
-            let mut cells = doc_to_cells(&ed.doc);
-            let count = cells.len();
-            let caret = match ed.sel {
-                Some((a, b)) if a < b && b <= count => cells_delete_range(&mut cells, a, b),
-                _ if ed.caret > 0 && ed.caret <= count => {
-                    cells_delete_range(&mut cells, ed.caret - 1, ed.caret)
-                }
-                _ => ed.caret.min(count),
-            };
-            ed.content =
-                text_editor::Content::with_text(&cells_to_doc(&para0, &cells).to_mtext_string());
-            ed.caret = caret;
-            ed.sel = Some((caret, caret));
-            ed.sel_anchor = caret;
-            ed.caret_blink_on = true;
-        }
-        self.rebuild_mtext_preview();
+        self.raw_delete(true);
     }
 
     /// Delete the selection, or the visible character at the caret.
     pub(super) fn mtext_delete(&mut self) {
-        if let Some(ed) = self.mtext_editor.as_mut() {
-            let para0 = doc_para0(&ed.doc);
-            let mut cells = doc_to_cells(&ed.doc);
-            let count = cells.len();
-            let caret = match ed.sel {
-                Some((a, b)) if a < b && b <= count => cells_delete_range(&mut cells, a, b),
-                _ if ed.caret < count => {
-                    cells_delete_range(&mut cells, ed.caret, ed.caret + 1)
-                }
-                _ => ed.caret.min(count),
-            };
-            ed.content =
-                text_editor::Content::with_text(&cells_to_doc(&para0, &cells).to_mtext_string());
-            ed.caret = caret;
-            ed.sel = Some((caret, caret));
-            ed.sel_anchor = caret;
-            ed.caret_blink_on = true;
-        }
-        self.rebuild_mtext_preview();
+        self.raw_delete(false);
     }
 
     /// Move the caret horizontally by `delta` visible characters.
     pub(super) fn mtext_caret_move(&mut self, delta: i32, extend_selection: bool) {
         if let Some(ed) = self.mtext_editor.as_mut() {
-            let n = doc_to_cells(&ed.doc).len() as i32;
-            let c = if extend_selection {
-                (ed.caret as i32 + delta).clamp(0, n) as usize
-            } else {
-                match ed.sel {
-                    Some((start, end)) if start < end && delta < 0 => start.min(n as usize),
-                    Some((start, end)) if start < end && delta > 0 => end.min(n as usize),
-                    _ => (ed.caret as i32 + delta).clamp(0, n) as usize,
-                }
-            };
-            ed.caret = c;
-            if extend_selection {
-                ed.sel = Some((ed.sel_anchor.min(c), ed.sel_anchor.max(c)));
-            } else {
-                ed.sel = Some((c, c));
-                ed.sel_anchor = c;
-            }
-            ed.caret_blink_on = true;
+            ed.caret_move(delta, extend_selection);
         }
     }
 
     /// Move the caret to the visually adjacent text line while preserving its
     /// horizontal position as closely as the laid-out glyph boxes allow.
-    pub(super) fn mtext_caret_move_vertical(
-        &mut self,
-        direction: i8,
-        extend_selection: bool,
-    ) {
+    pub(super) fn mtext_caret_move_vertical(&mut self, direction: i8, extend_selection: bool) {
         if let Some(ed) = self.mtext_editor.as_mut() {
-            let visible_count = doc_to_cells(&ed.doc).len();
-            let caret = vertical_caret_target(
-                &ed.glyph_boxes,
-                ed.caret,
-                visible_count,
-                direction,
-            );
-            ed.caret = caret;
-            if extend_selection {
-                ed.sel = Some((ed.sel_anchor.min(caret), ed.sel_anchor.max(caret)));
-            } else {
-                ed.sel = Some((caret, caret));
-                ed.sel_anchor = caret;
-            }
-            ed.caret_blink_on = true;
+            ed.caret_move_vertical(direction, extend_selection);
         }
+    }
+
+    /// Home / End / Page Up / Page Down in the editor: the start or end of
+    /// the caret's line, or with Ctrl (and the page keys) of the whole text.
+    /// Shift extends the selection. `false` when the editor is closed or the
+    /// key is another one.
+    pub(in crate::app) fn mtext_navigation_key(&mut self, key: &str) -> bool {
+        self.mtext_editor
+            .as_mut()
+            .filter(|ed| ed.show_preview)
+            .is_some_and(|ed| ed.navigation_key(key))
+    }
+
+    /// Tab and the formatting keys in the editor: Tab types a tab (makes a
+    /// list item, or in a table cell goes to the next cell), Ctrl+B / Ctrl+I / Ctrl+U toggle bold, italic and
+    /// underline. `None` when the editor is closed or the key is another one.
+    pub(in crate::app) fn mtext_editing_key(
+        &mut self,
+        key: &str,
+    ) -> Option<iced::Task<crate::app::Message>> {
+        if !self.mtext_editor.as_ref().is_some_and(|ed| ed.show_preview) {
+            return None;
+        }
+        if key == "TAB" {
+            // In a table cell Tab moves on to the next cell.
+            if self.table_edit_ui.table_cell_editor.is_some() {
+                return None;
+            }
+            if let Some(task) = self.table_cell_tab(true) {
+                return Some(task);
+            }
+            self.mtext_type("\t");
+            return Some(iced::Task::none());
+        }
+        let fmt = match key.strip_prefix(super::shortcuts::ACCEL)?.strip_prefix('+')? {
+            "B" => MTextFmt::Bold,
+            "I" => MTextFmt::Italic,
+            "U" => MTextFmt::Underline,
+            _ => return None,
+        };
+        Some(self.update(crate::app::Message::MText(MTextMsg::Fmt(fmt))))
     }
 
     /// Visible-character count of the current text.
@@ -1063,6 +1302,7 @@ impl super::OpenCADStudio {
     /// Select the whole editor text (Ctrl+A / triple-click).
     pub(super) fn mtext_select_all(&mut self) {
         if let Some(ed) = self.mtext_editor.as_mut() {
+            ed.typing_format = Default::default();
             let n = doc_to_cells(&ed.doc).len();
             ed.sel_anchor = 0;
             ed.sel = Some((0, n));
@@ -1079,11 +1319,11 @@ impl super::OpenCADStudio {
         // Effective name to stamp — never empty (so bold/italic survive
         // serialization): the picked font, or the resolved style font.
         let name: String = if default {
-            let doc = &self.tabs[self.active_tab].scene.document;
+            let doc = &self.tabs[self.active_tab].scene.session.document;
             self.mtext_editor
                 .as_ref()
                 .map(|ed| {
-                    crate::entities::text_support::resolve_text_style(&ed.style, doc).font_name
+                    style_font_family(&ed.style, doc)
                 })
                 .unwrap_or_default()
         } else {
@@ -1095,94 +1335,54 @@ impl super::OpenCADStudio {
             .and_then(|e| e.sel)
             .is_some_and(|(a, b)| a < b);
         if has_sel {
-            if let Some(ed) = self.mtext_editor.as_mut() {
-                let (a, b) = ed.sel.unwrap();
-                let para0 = doc_para0(&ed.doc);
-                let mut cells = doc_to_cells(&ed.doc);
-                let b = b.min(cells.len());
-                if a < b {
-                    for c in &mut cells[a..b] {
-                        if let Cell::Char(_, p) | Cell::Stack { props: p, .. } = c {
-                            let (bold, italic) = p
-                                .font
-                                .as_ref()
-                                .map(|f| (f.bold, f.italic))
-                                .unwrap_or_default();
-                            p.font = if default && !bold && !italic {
-                                None // reset to inherit the style font
-                            } else {
-                                Some(MTextFont::with_flags(name.clone(), bold, italic))
-                            };
-                        }
-                    }
-                    ed.content = text_editor::Content::with_text(
-                        &cells_to_doc(&para0, &cells).to_mtext_string(),
-                    );
-                    ed.sel = Some((a, b));
-                    ed.caret = b;
-                    ed.caret_blink_on = true;
-                }
-            }
-        } else if let Some(ed) = self.mtext_editor.as_mut() {
-            // No selection: the global font applies to the whole text.
-            ed.font = if default { String::new() } else { font.to_string() };
+            self.raw_selection_font(&name);
+        } else {
+            self.mtext_object_font(font);
         }
-        self.rebuild_mtext_preview();
     }
 
     /// Apply a colour from the shared Properties-style picker: to the selection
     /// (per-run) when there is one, else the whole text via the global colour.
     /// Closes the picker popup.
-    pub(super) fn mtext_apply_color(&mut self, color: acadrust::types::Color) {
-        use acadrust::types::Color as C;
-        let (mcolor, rgb): (Option<MTextColor>, Option<(u8, u8, u8)>) = match color {
-            C::Index(i) => (Some(MTextColor::Index(i as u16)), None),
-            C::Rgb { r, g, b } => (None, Some((r, g, b))),
-            _ => (None, None), // ByLayer / ByBlock → inherit
-        };
+    pub(super) fn mtext_apply_color(&mut self, color: document::types::Color) {
+        use document::types::Color as C;
         let has_sel = self
             .mtext_editor
             .as_ref()
             .and_then(|e| e.sel)
             .is_some_and(|(a, b)| a < b);
         if has_sel {
-            if let Some(ed) = self.mtext_editor.as_mut() {
-                let (a, b) = ed.sel.unwrap();
-                let para0 = doc_para0(&ed.doc);
-                let mut cells = doc_to_cells(&ed.doc);
-                let b = b.min(cells.len());
-                if a < b {
-                    for c in &mut cells[a..b] {
-                        if let Cell::Char(_, p) | Cell::Stack { props: p, .. } = c {
-                            p.color = mcolor.clone();
-                            p.color_rgb = rgb;
-                        }
-                    }
-                    ed.content = text_editor::Content::with_text(
-                        &cells_to_doc(&para0, &cells).to_mtext_string(),
-                    );
-                    ed.sel = Some((a, b));
-                    ed.caret = b;
-                    ed.caret_blink_on = true;
-                }
-            }
-        } else if let Some(ed) = self.mtext_editor.as_mut() {
-            // No selection: the global colour applies (ACI only; a true colour
-            // with no selection falls back to ByLayer).
-            ed.color_aci = match color {
+            self.raw_selection_color(color);
+        } else if let Some(ed) = self.mtext_editor.as_mut().filter(|ed| {
+            !self.command_line_ui.command_mtext_input && !(ed.editing.is_some() && ed.original.is_none())
+        }) {
+            // No selection: the MTEXT's own colour, as the Properties panel
+            // sets it; the text itself is not rewritten.
+            ed.record_undo();
+            ed.object_color = Some(color);
+        } else if self.mtext_editor.is_some() {
+            // A multileader's text or command-line input has no colour of
+            // its own: the whole-text colour applies (ACI only; a true
+            // colour with no selection falls back to ByLayer).
+            self.mtext_object_color(match color {
                 C::Index(i) => i as u16,
                 _ => 256,
-            };
+            });
         }
         if let Some(ed) = self.mtext_editor.as_mut() {
-            ed.color_picker_open = false;
+            ed.color_list_open = None;
         }
         self.rebuild_mtext_preview();
     }
 
-    /// Select the word at visible offset `off` (double-click).
+    /// Select the word at visible offset `off` (double-click); on a field,
+    /// open the Field dialog on it.
     pub(super) fn mtext_select_word(&mut self, off: usize) {
+        if self.mtext_edit_field_at(off) {
+            return;
+        }
         if let Some(ed) = self.mtext_editor.as_mut() {
+            ed.typing_format = Default::default();
             let cells = doc_to_cells(&ed.doc);
             let (a, b) = word_range(&cells, off);
             ed.sel_anchor = a;
@@ -1193,202 +1393,86 @@ impl super::OpenCADStudio {
     }
 
     /// The currently selected text as plain text (for Ctrl+C), or `None` when
-    /// the selection is empty.
-    pub(super) fn mtext_selected_text(&self) -> Option<String> {
+    /// the selection is empty. The same characters as formatted MTEXT are
+    /// kept for a paste back into the editor.
+    pub(super) fn mtext_selected_text(&mut self) -> Option<String> {
         let ed = self.mtext_editor.as_ref()?;
         let (a, b) = ed.sel.filter(|&(a, b)| a < b)?;
         let cells = doc_to_cells(&ed.doc);
         let slice = cells.get(a..b.min(cells.len()))?;
-        Some(cells_to_doc(&ParagraphProperties::default(), slice).to_plain_text())
+        let doc = cells_to_doc(&ParagraphProperties::default(), slice);
+        let plain = doc.to_plain_text();
+        let text = crate::entities::mtext_source::font_files_written(doc.to_mtext_string());
+        self.mtext_ui.mtext_clipboard = Some((plain.clone(), text));
+        Some(plain)
     }
 
-    /// Commit the editor — create a new MText or update the edited one.
+    /// Save & Close. See [`Self::commit_mtext_draft`].
     pub(super) fn mtext_commit(&mut self) -> bool {
-        let i = self.active_tab;
-        let Some(ed) = self.mtext_editor.take() else { return false };
-        let body_empty = ed.content.text().trim().is_empty();
-        let mut mt = ed.build_mtext();
-        let annotative = ed.editing.is_none()
-            && crate::scene::annotative::text_style_is_annotative(
-                &self.tabs[i].scene.document,
-                &mt.style,
-            );
-        if annotative {
-            mt.is_annotative = true;
-        }
-        if body_empty {
-            // Empty content: drop a new entity; leave an edited one untouched.
-            self.refresh_properties();
-            return false;
-        }
-        if let Some(h) = ed.editing {
-            self.push_undo_snapshot(i, "MTEXT");
-            match self.tabs[i].scene.document.get_entity_mut(h) {
-                Some(EntityType::MText(t)) => {
-                    t.value = mt.value;
-                    t.height = mt.height;
-                    t.attachment_point = mt.attachment_point;
-                    t.line_spacing_factor = mt.line_spacing_factor;
-                    t.rectangle_width = mt.rectangle_width;
-                }
-                Some(EntityType::MultiLeader(ml)) => {
-                    ml.context.text_string = mt.value;
-                    ml.context.text_height = mt.height;
-                    ml.context.line_spacing_factor = mt.line_spacing_factor;
-                    if mt.rectangle_width > 0.0 {
-                        ml.context.text_width = mt.rectangle_width;
-                    }
-                }
-                _ => {}
-            }
-            self.tabs[i]
-                .scene
-                .bump_entities(&[(h, crate::scene::ChangeKind::Modified)]);
-            self.tabs[i].dirty = true;
-        } else {
-            let plane = if self.tabs[i].editing_model_space() {
-                self.tabs[i].ucs_xform().working_plane()
-            } else {
-                crate::command::WorkingPlane::default()
-            };
-            let position = plane.to_local(glam::DVec3::new(
-                mt.insertion_point.x,
-                mt.insertion_point.y,
-                mt.insertion_point.z,
-            ));
-            mt.insertion_point = acadrust::types::Vector3::new(
-                position.x,
-                position.y,
-                position.z,
-            );
-            mt.rotation = 0.0;
-            self.push_undo_snapshot(i, "MTEXT");
-            let handle = self.commit_entity_handle(plane.place_entity(EntityType::MText(mt)));
-            if annotative {
-                let scale = self.tabs[i].scene.current_annotation_scale_handle();
-                if let (Some(handle), Some(scale)) = (handle, scale) {
-                    crate::scene::annotative::create_annotation_context(
-                        &mut self.tabs[i].scene.document,
-                        handle,
-                        scale,
-                    );
-                }
-            }
-            self.tabs[i].dirty = true;
-        }
-        self.refresh_properties();
-        true
+        self.commit_mtext_draft(false)
     }
 
-    /// Apply the buffer to the drawing but keep the editor open — the
-    /// style-manager model, where **Apply** commits and the dialog stays up
-    /// (closing is the ✕). A brand-new MText is created on the first apply and
-    /// then updated in place on later applies, so repeated Apply never leaves
-    /// duplicate entities behind.
+    /// Apply: save and keep editing the saved entity, the style-manager
+    /// model. A new MText is created on the first Apply and updated in
+    /// place after that, so repeated Apply never leaves duplicates.
     pub(super) fn mtext_apply(&mut self) {
-        let i = self.active_tab;
-        let (mut mt, editing, body_empty) = match self.mtext_editor.as_ref() {
-            Some(ed) => (
-                ed.build_mtext(),
-                ed.editing,
-                ed.content.text().trim().is_empty(),
-            ),
-            None => return,
-        };
-        let annotative = editing.is_none()
-            && crate::scene::annotative::text_style_is_annotative(
-                &self.tabs[i].scene.document,
-                &mt.style,
-            );
-        if annotative {
-            mt.is_annotative = true;
+        self.commit_mtext_draft(true);
+    }
+
+    /// Restore only the source hidden by this editor, even after a tab change.
+    pub(super) fn restore_mtext_editor_source(&mut self) {
+        let tab_id = self.mtext_editor.as_mut().and_then(|ed| ed.hidden_source_tab.take());
+        if let Some(tab) = tab_id.and_then(|id| self.tabs.iter_mut().find(|tab| tab.id == id)) {
+            tab.scene.set_mtext_editor_hidden(None);
         }
-        if body_empty {
-            return;
+        if tab_id.is_some() {
+            self.refresh_selected_grips();
         }
-        if let Some(h) = editing {
-            self.push_undo_snapshot(i, "MTEXT");
-            match self.tabs[i].scene.document.get_entity_mut(h) {
-                Some(EntityType::MText(t)) => {
-                    t.value = mt.value;
-                    t.height = mt.height;
-                    t.attachment_point = mt.attachment_point;
-                    t.line_spacing_factor = mt.line_spacing_factor;
-                    t.rectangle_width = mt.rectangle_width;
-                }
-                Some(EntityType::MultiLeader(ml)) => {
-                    ml.context.text_string = mt.value;
-                    ml.context.text_height = mt.height;
-                    ml.context.line_spacing_factor = mt.line_spacing_factor;
-                    if mt.rectangle_width > 0.0 {
-                        ml.context.text_width = mt.rectangle_width;
-                    }
-                }
-                _ => {}
-            }
-            self.tabs[i]
-                .scene
-                .bump_entities(&[(h, crate::scene::ChangeKind::Modified)]);
-            self.tabs[i].dirty = true;
-        } else {
-            let plane = if self.tabs[i].editing_model_space() {
-                self.tabs[i].ucs_xform().working_plane()
-            } else {
-                crate::command::WorkingPlane::default()
-            };
-            let position = plane.to_local(glam::DVec3::new(
-                mt.insertion_point.x,
-                mt.insertion_point.y,
-                mt.insertion_point.z,
-            ));
-            mt.insertion_point = acadrust::types::Vector3::new(
-                position.x,
-                position.y,
-                position.z,
-            );
-            mt.rotation = 0.0;
-            self.push_undo_snapshot(i, "MTEXT");
-            let handle = self.commit_entity_handle(plane.place_entity(EntityType::MText(mt)));
-            self.tabs[i].dirty = true;
-            if annotative {
-                let scale = self.tabs[i].scene.current_annotation_scale_handle();
-                if let (Some(handle), Some(scale)) = (handle, scale) {
-                    crate::scene::annotative::create_annotation_context(
-                        &mut self.tabs[i].scene.document,
-                        handle,
-                        scale,
-                    );
-                }
-            }
-            // Bind the editor to the fresh entity so the next Apply updates it.
-            if let (Some(h), Some(ed)) = (handle, self.mtext_editor.as_mut()) {
-                ed.editing = Some(h);
-            }
-        }
-        self.refresh_properties();
+    }
+
+    /// Drop the draft only after restoring the source in its owning tab.
+    pub(in crate::app) fn close_mtext_editor(&mut self) {
+        self.restore_mtext_editor_source();
+        self.mtext_editor = None;
     }
 
     /// Discard the editor without changing the drawing.
     pub(super) fn mtext_cancel(&mut self) {
-        self.mtext_editor = None;
+        self.close_table_cell_editor();
+        self.close_mtext_editor();
+        self.command_line_ui.command_mtext_input = false;
+        self.pending.pending_command_editor_text = None;
         self.reset_modal_geometry();
     }
 }
 
 #[cfg(test)]
+mod data_tests;
+#[cfg(test)]
+mod field_tests;
+#[cfg(test)]
+mod list_tests;
+#[cfg(test)]
+mod mleader_inline_height_tests;
+#[cfg(test)]
+mod options_tests;
+#[cfg(test)]
+mod ribbon_tests;
+#[cfg(test)]
+mod rotation_tests;
+#[cfg(test)]
+mod stack_tests;
+#[cfg(test)]
+mod typed_units_tests;
+
+#[cfg(test)]
 mod cell_tests {
     use super::*;
+    use document::entities::mtext_format::MTextParagraphAlignment;
 
     fn rt(s: &str) -> String {
         let doc = parse_mtext(s, true);
         cells_to_doc(&doc_para0(&doc), &doc_to_cells(&doc)).to_mtext_string()
-    }
-    fn paras(s: &str) -> Vec<String> {
-        parse_mtext(s, true)
-            .paragraphs
-            .iter()
-            .map(|p| p.spans.iter().map(|sp| sp.text.clone()).collect())
-            .collect()
     }
     fn cells_of(s: &str) -> Vec<Cell> {
         doc_to_cells(&parse_mtext(s, true))
@@ -1396,18 +1480,29 @@ mod cell_tests {
 
     #[test]
     fn roundtrip_idempotent() {
-        for s in ["hello", "a b c", "one\\Ptwo", "a\\Pb\\Pc", "trailing\\P", "a  b", "\\S1/2;"] {
+        for s in [
+            "hello",
+            "a b c",
+            "one\\Ptwo",
+            "a\\Pb\\Pc",
+            "trailing\\P",
+            "a  b",
+            "\\S1/2;",
+        ] {
             let once = rt(s);
             let twice = rt(&once);
-            assert_eq!(once, twice, "not idempotent for {s:?}: {once:?} vs {twice:?}");
+            assert_eq!(
+                once, twice,
+                "not idempotent for {s:?}: {once:?} vs {twice:?}"
+            );
         }
     }
 
     #[test]
     fn cell_count_matches_plain() {
         assert_eq!(cells_of("ab\\Pcd").len(), 5); // a b Break c d
-        // parse_mtext drops the trailing empty paragraph; the app restores it in
-        // rebuild() (raw.ends_with("\\P")), so this pure-parse count is 2.
+                                                  // parse_mtext drops the trailing empty paragraph; the app restores it in
+                                                  // rebuild() (raw.ends_with("\\P")), so this pure-parse count is 2.
         assert_eq!(cells_of("ab\\P").len(), 2);
     }
 
@@ -1422,35 +1517,6 @@ mod cell_tests {
         ];
         let back = doc_to_cells(&cells_to_doc(&ParagraphProperties::default(), &cells));
         assert_eq!(back, cells);
-        // Typing after the trailing break lands on the new (empty) paragraph.
-        let mut c2 = cells.clone();
-        c2.splice(3..3, str_to_cells("x", &SpanProperties::default(), &ParagraphProperties::default()));
-        assert_eq!(
-            paras(&cells_to_doc(&ParagraphProperties::default(), &c2).to_mtext_string()),
-            vec!["ab", "x"]
-        );
-    }
-
-    #[test]
-    fn insert_break_splits_paragraph() {
-        let mut cells = cells_of("abcd");
-        cells.splice(2..2, str_to_cells("\\P", &SpanProperties::default(), &ParagraphProperties::default()));
-        assert_eq!(paras(&cells_to_doc(&ParagraphProperties::default(), &cells).to_mtext_string()), vec!["ab", "cd"]);
-    }
-
-    #[test]
-    fn backspace_break_merges_paragraphs() {
-        let mut cells = cells_of("ab\\Pcd"); // [a,b,Break,c,d]
-        let caret = cells_delete_range(&mut cells, 2, 3); // delete the Break slot
-        assert_eq!(caret, 2);
-        assert_eq!(paras(&cells_to_doc(&ParagraphProperties::default(), &cells).to_mtext_string()), vec!["abcd"]);
-    }
-
-    #[test]
-    fn delete_range_across_paragraphs() {
-        let mut cells = cells_of("abc\\Pdef"); // [a,b,c,Break,d,e,f]
-        cells_delete_range(&mut cells, 1, 5); // b c Break d
-        assert_eq!(paras(&cells_to_doc(&ParagraphProperties::default(), &cells).to_mtext_string()), vec!["aef"]);
     }
 
     #[test]
@@ -1458,11 +1524,8 @@ mod cell_tests {
         let cells = cells_of("\\S1/2;");
         assert_eq!(cells.len(), 3);
         assert!(matches!(cells[0], Cell::Stack { head: true, .. }));
-        assert!(cells[1].is_stack_cont() && cells[2].is_stack_cont());
-        let mut c2 = cells.clone();
-        let start = cells_delete_range(&mut c2, 1, 2); // interior delete widens to whole run
-        assert_eq!(start, 0);
-        assert!(c2.is_empty());
+        assert!(matches!(cells[1], Cell::Stack { head: false, .. }));
+        assert!(matches!(cells[2], Cell::Stack { head: false, .. }));
     }
 
     fn centred_para(text: &str) -> MTextParagraph {
@@ -1489,26 +1552,6 @@ mod cell_tests {
             Some(MTextParagraphAlignment::Center),
             "alignment must survive the cell round-trip"
         );
-
-        // A newly inserted break clones the current paragraph's alignment.
-        let mut doc2 = MTextDocument::new();
-        doc2.paragraphs.clear();
-        doc2.paragraphs.push(centred_para("abc"));
-        let p0 = doc_para0(&doc2);
-        let mut cells2 = doc_to_cells(&doc2);
-        let pp = para_props_at(&p0, &cells2, 2);
-        cells2.splice(2..2, str_to_cells("\\P", &SpanProperties::default(), &pp));
-        let out = cells_to_doc(&p0, &cells2);
-        assert_eq!(out.paragraphs.len(), 2);
-        assert_eq!(
-            out.paragraphs[0].properties.alignment,
-            Some(MTextParagraphAlignment::Center)
-        );
-        assert_eq!(
-            out.paragraphs[1].properties.alignment,
-            Some(MTextParagraphAlignment::Center),
-            "split paragraph inherits alignment"
-        );
     }
 
     #[test]
@@ -1518,7 +1561,7 @@ mod cell_tests {
         assert_eq!(word_range(&cells, 8), (6, 11)); // inside "world"
         assert_eq!(word_range(&cells, 5), (5, 6)); // the space itself
         assert_eq!(word_range(&cells, 11), (6, 11)); // past end → last word
-        // Double-click does not cross a paragraph break.
+                                                     // Double-click does not cross a paragraph break.
         let c2 = cells_of("ab\\Pcd"); // a b Break c d
         assert_eq!(word_range(&c2, 0), (0, 2)); // "ab"
         assert_eq!(word_range(&c2, 2), (2, 3)); // the break alone
@@ -1529,7 +1572,7 @@ mod cell_tests {
     // round-trip so the renderer actually sees them.
     #[test]
     fn per_run_color_and_font_persist() {
-        use acadrust::entities::mtext_format::{MTextColor, MTextFont};
+        use document::entities::mtext_format::{MTextColor, MTextFont};
         let mut p = SpanProperties::default();
         p.color = Some(MTextColor::Index(1)); // red
         p.font = Some(MTextFont::with_flags("Arial".to_string(), true, false)); // bold Arial
@@ -1542,48 +1585,140 @@ mod cell_tests {
         assert_eq!(f.name, "Arial");
         assert!(f.bold);
     }
+}
 
-    // The global toolbar defaults fold onto the text as real span properties
-    // (replacing the old hand-built `\f;\C;…` prefix), and survive serialization.
-    #[test]
-    fn global_defaults_fold_into_spans() {
-        let mut ed = MTextEditorState::new(DVec3::ZERO, "hello world", 2.5, None);
-        ed.font = "Arial".to_string();
-        ed.color_aci = 1; // red
-        ed.oblique = "15".to_string();
-        ed.width = "2".to_string();
-        let doc = parse_mtext(&ed.folded_value(), true);
-        assert_eq!(doc.to_plain_text(), "hello world");
-        let p = &doc.paragraphs[0].spans[0].properties;
-        assert_eq!(p.font.as_ref().map(|f| f.name.as_str()), Some("Arial"));
-        assert_eq!(p.color, Some(MTextColor::Index(1)));
-        assert_eq!(p.oblique_angle, Some(15.0));
-        assert_eq!(p.width_factor, Some(2.0));
-    }
+/// The font family of text style `style`, as a `\f` code names it. A
+/// resolved .shx font is a full path: only its file name goes in, since a
+/// path's separators are not allowed there.
+fn style_font_family(style: &str, doc: &document::Document) -> String {
+    let font = crate::entities::text_support::resolve_text_style(style, doc).font_name;
+    let family = crate::scene::text::sysfont::split_style(&font).0;
+    family
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(family)
+        .to_string()
+}
 
-    #[test]
-    fn trailing_break_detection() {
-        assert!(content_has_trailing_break("{ab\\P}")); // braced (to_mtext_string form)
-        assert!(content_has_trailing_break("ab\\P")); // unbraced
-        assert!(!content_has_trailing_break("{a\\Pb}")); // break in the middle
-        assert!(!content_has_trailing_break("ab"));
-        assert!(!content_has_trailing_break("{x\\\\P}")); // escaped literal backslash + P
-    }
-
-    #[test]
-    fn enter_at_end_survives_rebuild() {
-        // Type "ab", Enter at end -> cells [a, b, Break].
-        let cells = vec![
-            Cell::Char('a', SpanProperties::default()),
-            Cell::Char('b', SpanProperties::default()),
-            Cell::Break(ParagraphProperties::default(), false),
-        ];
-        let raw = cells_to_doc(&ParagraphProperties::default(), &cells).to_mtext_string();
-        // rebuild() re-parses + restores the trailing empty paragraph.
-        let mut d = parse_mtext(&raw, true);
-        if content_has_trailing_break(&raw) {
-            d.paragraphs.push(MTextParagraph::new());
+impl MTextEditorState {
+    /// Find Next: selects the next match of the find text after the caret,
+    /// wrapping round to the start.
+    fn find_next(&mut self) {
+        let needle: Vec<char> = self.find_text.chars().collect();
+        if needle.is_empty() {
+            return;
         }
-        assert_eq!(doc_to_cells(&d).len(), 3, "trailing break must survive rebuild");
+        let cells = doc_to_cells(&self.doc);
+        let chars: Vec<Option<char>> = cells
+            .iter()
+            .map(|cell| match cell {
+                Cell::Char(ch, _) => Some(*ch),
+                Cell::Break(..) => Some('\n'),
+                Cell::Stack { .. } => None,
+            })
+            .collect();
+        if needle.len() > chars.len() {
+            return;
+        }
+        let start = self.caret.min(chars.len());
+        let last_start = chars.len() - needle.len();
+        let found = (start..=last_start)
+            .chain(0..start.min(last_start + 1))
+            .find(|index| {
+                chars[*index..*index + needle.len()]
+                    .iter()
+                    .zip(&needle)
+                    .all(|(actual, expected)| actual == &Some(*expected))
+            });
+        if let Some(found) = found {
+            self.sel_anchor = found;
+            self.sel = Some((found, found + needle.len()));
+            self.caret = found + needle.len();
+            self.caret_blink_on = true;
+        }
+    }
+
+    fn caret_move(&mut self, delta: i32, extend_selection: bool) {
+        self.typing_format = Default::default();
+        let n = doc_to_cells(&self.doc).len() as i32;
+        let c = if extend_selection {
+            (self.caret as i32 + delta).clamp(0, n) as usize
+        } else {
+            match self.sel {
+                Some((start, end)) if start < end && delta < 0 => start.min(n as usize),
+                Some((start, end)) if start < end && delta > 0 => end.min(n as usize),
+                _ => (self.caret as i32 + delta).clamp(0, n) as usize,
+            }
+        };
+        self.caret = c;
+        if extend_selection {
+            self.sel = Some((self.sel_anchor.min(c), self.sel_anchor.max(c)));
+        } else {
+            self.sel = Some((c, c));
+            self.sel_anchor = c;
+        }
+        self.caret_blink_on = true;
+    }
+
+    /// Moves the caret to the visually adjacent text line, keeping its
+    /// horizontal position as closely as the laid-out glyph boxes allow.
+    fn caret_move_vertical(&mut self, direction: i8, extend_selection: bool) {
+        self.typing_format = Default::default();
+        let visible_count = doc_to_cells(&self.doc).len();
+        let caret = vertical_caret_target(&self.glyph_boxes, self.caret, visible_count, direction);
+        self.caret = caret;
+        if extend_selection {
+            self.sel = Some((self.sel_anchor.min(caret), self.sel_anchor.max(caret)));
+        } else {
+            self.sel = Some((caret, caret));
+            self.sel_anchor = caret;
+        }
+        self.caret_blink_on = true;
+    }
+
+    /// Home / End / Page Up / Page Down; `false` for another key.
+    fn navigation_key(&mut self, key: &str) -> bool {
+        let mut parts: Vec<&str> = key.split('+').collect();
+        let Some(name) = parts.pop() else {
+            return false;
+        };
+        if parts.iter().any(|part| !matches!(*part, "SHIFT" | "CTRL")) {
+            return false;
+        }
+        let extend_selection = parts.contains(&"SHIFT");
+        let whole = parts.contains(&"CTRL");
+        let visible_count = doc_to_cells(&self.doc).len();
+        let caret = match name {
+            "PAGEUP" => 0,
+            "PAGEDOWN" => visible_count,
+            "HOME" if whole => 0,
+            "END" if whole => visible_count,
+            "HOME" | "END" => {
+                line_edge_caret(&self.glyph_boxes, self.caret, visible_count, name == "END")
+            }
+            _ => return false,
+        };
+        self.typing_format = Default::default();
+        self.caret = caret;
+        if extend_selection {
+            self.sel = Some((self.sel_anchor.min(caret), self.sel_anchor.max(caret)));
+        } else {
+            self.sel = Some((caret, caret));
+            self.sel_anchor = caret;
+        }
+        self.caret_blink_on = true;
+        true
+    }
+}
+
+/// The default ink of the MTEXT and table-cell editor previews against the
+/// background they are drawn over: black on a light sheet (as colour 7 is
+/// drawn there), the editor's light grey on a dark background.
+pub(crate) fn preview_ink(bg: [f32; 4]) -> [f32; 4] {
+    let luminance = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
+    if luminance > 0.5 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [0.92, 0.92, 0.92, 1.0]
     }
 }

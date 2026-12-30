@@ -46,15 +46,15 @@ struct HatchUniforms {
     grad_sin:     f32,        // 52: gradient direction sin
     grad_min:     f32,        // 56: gradient proj_min
     grad_range:   f32,        // 60: gradient proj_range
-    origin:       vec2<f32>,  // 64: hatch-local pattern origin (boundary
-    //                        //     centre). Pattern math runs against
-    //                        //     `xz - origin` so the f32 modulo doesn't
-    //                        //     catastrophically cancel when world coords
-    //                        //     are large and pattern spacing is small.
-    origin_low:   vec2<f32>,  // 72: anchor low residual (double-single)
+    origin:       vec2<f32>,  // 64: reserved pattern origin
+    origin_low:   vec2<f32>,  // 72: reserved low residual
     draw_depth:   f32,        // 80: signed (-1,1) draw-order bias; 0 = neutral
     _pad0:        f32,        // 84
     _pad1:        vec2<f32>,  // 88
+    plane_origin_high: vec4<f32>,
+    plane_origin_low:  vec4<f32>,
+    plane_x:           vec4<f32>,
+    plane_y:           vec4<f32>,
 }
 @group(1) @binding(0) var<uniform> h: HatchUniforms;
 
@@ -89,35 +89,30 @@ struct FamilyBatch {
 
 // ── Vertex shader ──────────────────────────────────────────────────────────
 
-struct VIn  { @location(0) pos: vec3<f32> }
+struct VIn  {
+    @location(0) pos: vec3<f32>,
+    @location(1) translation: vec3<f32>,
+    @location(2) translation_low: vec3<f32>,
+    @location(3) draw_depth: f32,
+}
 struct VOut {
-    @builtin(position) clip: vec4<f32>,
+    @invariant @builtin(position) clip: vec4<f32>,
     @location(0)       xz:   vec2<f32>,
+    // Clip z and w before the draw order moved them (draw_order.wgsl).
+    @location(1) raw_depth: vec2<f32>,
 }
 
 @vertex fn vs_main(v: VIn) -> VOut {
     var o: VOut;
-    // v.pos comes in pre-shifted to hatch-local space (CPU subtracted
-    // h.origin from the quad). Add origin back inside the view_proj
-    // multiply to land at the correct world-space clip position. The
-    // f32+f32 addition can lose sub-mm precision at very far hatches
-    // but the result feeds view_proj for screen NDC where sub-pixel
-    // jitter is invisible. The local-space `xz` we export to the
-    // fragment shader stays at full f32 precision so the in_polygon /
-    // pattern math doesn't catastrophically cancel.
-    // Double-single relative-to-eye: anchor high cancels eye_high (Sterbenz);
-    // boundary-local v.pos + anchor low + (−eye_low) carry the residual.
-    let hi = vec3<f32>(h.origin.x - u.eye_high.x,
-                       h.origin.y - u.eye_high.y,
-                       -u.eye_high.z);
-    let lo = vec3<f32>(v.pos.x + h.origin_low.x - u.eye_low.x,
-                       v.pos.y + h.origin_low.y - u.eye_low.y,
-                       v.pos.z - u.eye_low.z);
+    let local_world = h.plane_x.xyz * v.pos.x + h.plane_y.xyz * v.pos.y;
+    let hi = h.plane_origin_high.xyz - u.eye_high + v.translation;
+    let lo = local_world + h.plane_origin_low.xyz + v.translation_low - u.eye_low;
     o.clip = u.view_rot * vec4<f32>(hi + lo, 1.0);
-    // Draw-order bias (see wire.wgsl): the mask erases what draws BELOW its
+    // Draw-order bias (see draw_order.wgsl): the mask erases what draws BELOW its
     // entity and loses to what draws above — including its own frame wire,
     // which rides a +half-rank override.
-    o.clip.z = o.clip.z - h.draw_depth * 0.001 * o.clip.w;
+    o.raw_depth = o.clip.zw;
+    o.clip = apply_draw_order(o.clip, h.draw_depth + v.draw_depth);
     o.xz   = vec2<f32>(v.pos.x, v.pos.y);
     return o;
 }
@@ -266,6 +261,9 @@ fn check_family(
     // Taken here, in uniform control flow — see check_family.
     let ddx_xz = dpdx(v.xz);
     let ddy_xz = dpdy(v.xz);
+    if behind_meshes(v.clip, v.raw_depth) {
+        discard;
+    }
 
     // 1. Boundary test.
     if !in_polygon(v.xz) { discard; }
@@ -298,12 +296,7 @@ fn check_family(
         }
     }
 
-    // 4. Pattern: v.xz is already in hatch-local space (CPU pre-shifted
-    //    quad + BoundaryData by h.origin). The PAT family origin
-    //    (typically (0,0)) is treated as relative to h.origin, so
-    //    pattern phase is per-hatch rather than world-aligned — that
-    //    trade-off is the price of f32 precision at large drawing
-    //    extents.
+    // 4. Pattern coordinates are fill-local.
     let cos_off = cos(h.angle_offset);
     let sin_off = sin(h.angle_offset);
     for (var i = 0u; i < f.n_families; i++) {

@@ -1,26 +1,4 @@
-<?xml version='1.0' encoding='windows-1252'?>
-<!--
-  WiX source for the Windows MSI installer.
-
-  Build (CI / locally with WiX Toolset 3.x in PATH):
-    candle.exe -arch x64 -dVersion=<x.y.z> -dSource=target\release\OpenCADStudio.exe \
-               -dIcon=packaging\windows\AppIcon.ico packaging\windows\main.wxs \
-               -out packaging\windows\main.wixobj
-    light.exe  packaging\windows\main.wixobj -ext WixUIExtension -out OpenCADStudio.msi
-
-  Provides:
-    * Per-machine install under Program Files\Open CAD Studio.
-    * Start Menu shortcut under Programs\Open CAD Studio.
-    * Desktop shortcut.
-    * File associations for .dwg and .dxf via a single ProgID; both
-      route through `OpenCADStudio.exe "%1"` so the OS hands the file
-      path to the app as argv[1] (consumed in OpenCADStudio::boot).
-    * Default Programs registration (Capabilities + RegisteredApplications)
-      so the app shows up in Settings > Default Apps and can be set as the
-      default handler for .dwg / .dxf.
-    * Standard Add/Remove Programs entry with icon.
-    * MajorUpgrade — installing a newer MSI replaces the old version.
--->
+<?xml version='1.0' encoding='UTF-8'?>
 <Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
   <Product
     Id='*'
@@ -33,18 +11,22 @@
 
     <Package
       Id='*'
-      Keywords='Installer'
-      Description='Open CAD Studio Installer'
+      Keywords='!(loc.Installer)'
+      Description='!(loc.InstallerDescription)'
       Manufacturer='Hakan Seven'
-      InstallerVersion='450'
+      InstallerVersion='500'
       Languages='1033'
       Compressed='yes'
       InstallScope='perMachine'
       SummaryCodepage='1252' />
 
+    <!-- The previous version is removed after the new one is installed, so
+         components that stay (the executable and the shortcuts) are kept
+         instead of being deleted and recreated (#3593). Component GUIDs
+         must therefore stay the same across releases. -->
     <MajorUpgrade
-      Schedule='afterInstallInitialize'
-      DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.' />
+      Schedule='afterInstallExecute'
+      DowngradeErrorMessage='!(loc.DowngradeError)' />
 
     <Media Id='1' Cabinet='product.cab' EmbedCab='yes' />
 
@@ -54,12 +36,7 @@
     <Property Id='ARPURLINFOABOUT' Value='https://github.com/HakanSeven12/OpenCADStudio' />
     <Property Id='ARPURLUPDATEINFO' Value='https://github.com/HakanSeven12/OpenCADStudio/releases' />
     <Property Id='ARPCONTACT' Value='Hakan Seven' />
-    <Property Id='ARPCOMMENTS' Value='2D/3D CAD application for DWG and DXF drawings.' />
-    <!--
-      Hide "Repair" from the Apps & Features entry — there is no repair flow.
-      "Modify" is deliberately left enabled: WixUI_FeatureTree supports it, so
-      users can add/remove the optional Desktop shortcut feature later.
-    -->
+    <Property Id='ARPCOMMENTS' Value='!(loc.ApplicationDescription)' />
     <Property Id='ARPNOREPAIR' Value='1' />
 
     <Directory Id='TARGETDIR' Name='SourceDir'>
@@ -72,75 +49,35 @@
               Name='OpenCADStudio.exe'
               DiskId='1'
               Source='$(var.Source)'
-              KeyPath='yes'>
-              <Shortcut
-                Id='StartMenuShortcut'
-                Directory='ProgramMenuDir'
-                Name='Open CAD Studio'
-                Description='Launch Open CAD Studio'
-                WorkingDirectory='APPLICATIONROOTDIRECTORY'
-                Icon='AppIcon.ico'
-                IconIndex='0'
-                Advertise='yes' />
-            </File>
-
-            <!-- DWG/DXF file-type icons, generated from the mimetype SVGs
-                 (CI: magick image-vnd.{dwg,dxf}.svg -> {dwg,dxf}.ico). -->
+              KeyPath='yes' />
             <File Id='DwgIco' Name='dwg.ico' DiskId='1' Source='packaging\windows\dwg.ico' />
             <File Id='DxfIco' Name='dxf.ico' DiskId='1' Source='packaging\windows\dxf.ico' />
-
-            <!-- DWG thumbnail provider (IThumbnailProvider). Ships beside the
-                 exe; OpenCADStudio self-registers it under HKCU on startup
-                 (see file_association::install_thumbnailer). -->
             <File
               Id='DwgThumbDll'
               Name='dwg_thumbnailer_win.dll'
               DiskId='1'
-              Source='target\release\dwg_thumbnailer_win.dll' />
-
-            <!--
-              File associations. Two ProgIDs (one per extension) so the
-              `<Verb Id='open'>` rows don't collide on the same registry
-              primary key — both ProgIDs invoke the same exe with the
-              file path as `argv[1]`.
-            -->
+              Source='$(var.ThumbDll)' />
             <ProgId
               Id='OpenCADStudio.DWG'
-              Description='DWG Drawing'
+              Description='!(loc.DwgDrawing)'
               Icon='DwgIco'
               IconIndex='0'>
               <Extension Id='dwg' ContentType='image/vnd.dwg'>
-                <Verb Id='open' Command='Open' TargetFile='OpenCADStudioEXE' Argument='"%1"' />
+                <Verb Id='open' Command='!(loc.Open)' TargetFile='OpenCADStudioEXE' Argument='"%1"' />
               </Extension>
             </ProgId>
 
             <ProgId
               Id='OpenCADStudio.DXF'
-              Description='DXF Drawing'
+              Description='!(loc.DxfDrawing)'
               Icon='DxfIco'
               IconIndex='0'>
               <Extension Id='dxf' ContentType='image/vnd.dxf'>
-                <Verb Id='open' Command='Open' TargetFile='OpenCADStudioEXE' Argument='"%1"' />
+                <Verb Id='open' Command='!(loc.Open)' TargetFile='OpenCADStudioEXE' Argument='"%1"' />
               </Extension>
             </ProgId>
           </Component>
-
-          <!--
-            Default Programs registration. The ProgId/Extension rows above
-            register the handlers, but modern Windows (8+) guards the actual
-            default via a per-user UserChoice hash an installer can't forge.
-            Publishing Capabilities + a RegisteredApplications entry is the
-            supported way in: it makes Open CAD Studio appear in Settings >
-            Default Apps and the "Open with" list, so .dwg / .dxf can be set
-            to it. The keys are HKLM-wide, so the shell picks them up on its
-            next association query without a forced refresh.
-          -->
           <Component Id='DefaultPrograms' Guid='6f3e9b2a-1c4d-4f8a-9b7e-2d5a8c1f0e63' Win64='yes'>
-            <!--
-              Applications\<exename>\DefaultIcon is what Windows shows in the
-              "Open with" context-menu list and "Choose another app" picker.
-              Without it the entry appears with a blank generic document icon.
-            -->
             <RegistryValue
               Root='HKLM'
               Key='SOFTWARE\Classes\Applications\OpenCADStudio.exe\DefaultIcon'
@@ -170,6 +107,20 @@
               Name='.dxf'
               Type='string'
               Value='' />
+            <!-- Offer the ProgId (with its icon) in "Open with" instead of the bare exe. -->
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\.dwg\OpenWithProgids'
+              Name='OpenCADStudio.DWG'
+              Type='string'
+              Value='' />
+            <!-- Offer the ProgId (with its icon) in "Open with" instead of the bare exe. -->
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\.dxf\OpenWithProgids'
+              Name='OpenCADStudio.DXF'
+              Type='string'
+              Value='' />
             <RegistryValue
               Root='HKLM'
               Key='Software\Open CAD Studio\Capabilities'
@@ -181,7 +132,7 @@
               Key='Software\Open CAD Studio\Capabilities'
               Name='ApplicationDescription'
               Type='string'
-              Value='2D/3D CAD application for DWG and DXF drawings.' />
+              Value='!(loc.ApplicationDescription)' />
             <RegistryValue
               Root='HKLM'
               Key='Software\Open CAD Studio\Capabilities\FileAssociations'
@@ -202,35 +153,86 @@
               Value='Software\Open CAD Studio\Capabilities' />
           </Component>
 
+          <?ifdef LispPluginDir ?>
+          <Directory Id='BundledPluginsDir' Name='plugins'>
+            <Directory Id='LispPluginInstallDir' Name='opencad.lisp_and_ide'>
+              <Component Id='LispPluginCore' Guid='7b9f4e21-8c3d-4a62-b5f0-1d4e9a2c8b73' Win64='yes'>
+                <File
+                  Id='LispPluginManifest'
+                  Name='plugin.toml'
+                  DiskId='1'
+                  Source='$(var.LispPluginDir)\plugin.toml'
+                  KeyPath='yes' />
+                <File
+                  Id='LispPluginDll'
+                  Name='opencad.lisp_and_ide.dll'
+                  DiskId='1'
+                  Source='$(var.LispPluginDir)\opencad.lisp_and_ide.dll' />
+                <File
+                  Id='LispIdeExe'
+                  Name='opencad_lisp_ide.exe'
+                  DiskId='1'
+                  Source='$(var.LispPluginDir)\opencad_lisp_ide.exe' />
+              </Component>
+              <Directory Id='LispTutorialsInstallDir' Name='tutorials'>
+                <Component Id='LispPluginTutorials' Guid='c4e82a19-5f1b-4d70-9a3e-6b2c8f4d1e95' Win64='yes'>
+                  <File
+                    Id='LispTutorialIndex'
+                    Name='index.html'
+                    DiskId='1'
+                    Source='$(var.LispPluginDir)\tutorials\index.html'
+                    KeyPath='yes' />
+                  <File
+                    Id='LispTutorialDialog'
+                    Name='dialog_tutorial.html'
+                    DiskId='1'
+                    Source='$(var.LispPluginDir)\tutorials\dialog_tutorial.html' />
+                  <File
+                    Id='LispTutorialPanel'
+                    Name='panel_tutorial.html'
+                    DiskId='1'
+                    Source='$(var.LispPluginDir)\tutorials\panel_tutorial.html' />
+                </Component>
+              </Directory>
+            </Directory>
+          </Directory>
+          <?endif ?>
+
         </Directory>
       </Directory>
 
+      <!-- The Start menu shortcut points straight at the executable instead
+           of being advertised: an advertised shortcut carries the product
+           code, so once an upgrade removed the old product, Start and
+           taskbar pins made from it no longer resolved and dropped out
+           (#3593). It sits in Programs itself rather than the old
+           "Open CAD Studio" folder, so removing the previous version's
+           advertised shortcut there cannot take this one along. -->
       <Directory Id='ProgramMenuFolder'>
-        <Directory Id='ProgramMenuDir' Name='Open CAD Studio'>
-          <Component Id='ProgramMenuDirComp' Guid='34a788ba-f9d4-4e73-b1ff-9eb8749b369e'>
-            <RemoveFolder Id='ProgramMenuDir' On='uninstall' />
-            <RegistryValue
-              Root='HKCU'
-              Key='Software\Open CAD Studio'
-              Name='installed'
-              Type='integer'
-              Value='1'
-              KeyPath='yes' />
-          </Component>
-        </Directory>
+        <Component Id='StartMenuShortcutComp' Guid='0d6a3f8e-5b27-4c91-a4e6-8f1b2c7d9e40'>
+          <Shortcut
+            Id='StartMenuShortcut'
+            Name='Open CAD Studio'
+            Description='!(loc.Launch)'
+            Target='[APPLICATIONROOTDIRECTORY]OpenCADStudio.exe'
+            WorkingDirectory='APPLICATIONROOTDIRECTORY'
+            Icon='AppIcon.ico'
+            IconIndex='0' />
+          <RegistryValue
+            Root='HKCU'
+            Key='Software\Open CAD Studio'
+            Name='start_menu_shortcut'
+            Type='integer'
+            Value='1'
+            KeyPath='yes' />
+        </Component>
       </Directory>
-
-      <!--
-        Desktop shortcut. A non-advertised shortcut with an explicit Target;
-        the HKCU registry value is the component KeyPath (a shortcut on its own
-        cannot be a KeyPath for a per-user resource).
-      -->
-      <Directory Id='DesktopFolder' Name='Desktop'>
+      <Directory Id='DesktopFolder' Name='!(loc.Desktop)'>
         <Component Id='DesktopShortcutComp' Guid='c5c7f1c4-3d8a-4efd-b049-4662d9143dcd'>
           <Shortcut
             Id='DesktopShortcut'
             Name='Open CAD Studio'
-            Description='Launch Open CAD Studio'
+            Description='!(loc.Launch)'
             Target='[APPLICATIONROOTDIRECTORY]OpenCADStudio.exe'
             WorkingDirectory='APPLICATIONROOTDIRECTORY'
             Icon='AppIcon.ico'
@@ -246,40 +248,28 @@
       </Directory>
     </Directory>
 
-    <Feature Id='Complete' Title='Open CAD Studio' Level='1' Display='expand'>
+    <Feature
+      Id='Complete'
+      Title='Open CAD Studio'
+      Level='1'
+      Display='expand'
+      ConfigurableDirectory='APPLICATIONROOTDIRECTORY'>
       <ComponentRef Id='MainExecutable' />
       <ComponentRef Id='DefaultPrograms' />
-      <ComponentRef Id='ProgramMenuDirComp' />
-      <!-- Optional, user-deselectable in the feature tree (default on). -->
+      <ComponentRef Id='StartMenuShortcutComp' />
+      <?ifdef LispPluginDir ?>
+      <ComponentRef Id='LispPluginCore' />
+      <ComponentRef Id='LispPluginTutorials' />
+      <?endif ?>
       <Feature
         Id='DesktopShortcut'
-        Title='Desktop shortcut'
-        Description='Add a shortcut to Open CAD Studio on the desktop.'
+        Title='!(loc.DesktopShortcut)'
+        Description='!(loc.DesktopShortcutDescription)'
         Level='1'
         Absent='allow'>
         <ComponentRef Id='DesktopShortcutComp' />
       </Feature>
     </Feature>
-
-    <!--
-      Refresh the shell after install so the new .dwg / .dxf file-type icons
-      and associations appear immediately instead of only after a reboot or an
-      icon-cache rebuild. `ie4uinit -show` rebuilds the per-user icon cache.
-      Immediate execution keeps property access ([SystemFolder]); Return='ignore'
-      means it can never fail the install, and the NOT REMOVE condition skips it
-      on uninstall.
-    -->
-    <CustomAction
-      Id='RefreshShellIcons'
-      Directory='APPLICATIONROOTDIRECTORY'
-      ExeCommand='"[SystemFolder]ie4uinit.exe" -show'
-      Execute='immediate'
-      Return='ignore' />
-    <InstallExecuteSequence>
-      <Custom Action='RefreshShellIcons' After='InstallFinalize'>NOT REMOVE</Custom>
-    </InstallExecuteSequence>
-
-    <!-- Installer UI + finish-screen launch checkbox (see ui.wxs). -->
     <UIRef Id='OpenCADStudioUI' />
 
   </Product>

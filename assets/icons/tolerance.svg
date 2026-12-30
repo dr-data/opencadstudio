@@ -1,13 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="64" height="64">
-  <!-- GD&T frame box -->
-  <rect x="2" y="8" width="20" height="8" rx="0.5" stroke="#4cc9f0" stroke-width="1.5" fill="none"/>
-  <!-- Vertical dividers -->
-  <line x1="8" y1="8" x2="8" y2="16" stroke="#4cc9f0" stroke-width="1"/>
-  <line x1="14" y1="8" x2="14" y2="16" stroke="#4cc9f0" stroke-width="1"/>
-  <!-- Symbols -->
-  <text x="4" y="14.5" font-size="6" fill="#e0e0e0" font-family="monospace" text-anchor="middle">⊙</text>
-  <text x="11" y="14" font-size="4.5" fill="#e0e0e0" font-family="monospace" text-anchor="middle">0.1</text>
-  <text x="17" y="14" font-size="5" fill="#e0e0e0" font-family="monospace" text-anchor="middle">A</text>
-  <!-- Leader/datum triangle -->
-  <polygon points="12,4 10,8 14,8" fill="#4cc9f0"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><path d="M1.5 4.5H14.5V11.5H1.5Z" fill="none" stroke="#f0c040"/><path d="M5.5 4.5L5.5 11.5" fill="none" stroke="#f0c040"/><path d="M10.5 4.5L10.5 11.5" fill="none" stroke="#f0c040"/><path d="M3 7H5V10H3Z" fill="#ffffff"/><path d="M7 7H9V8H7Z" fill="#ffffff"/><path d="M7 9H9V10H7Z" fill="#ffffff"/><path d="M12 7H13V10H12Z" fill="#ffffff"/></svg>

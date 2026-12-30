@@ -8,7 +8,19 @@ license = "GPL-3.0-only"
 repository = "your-account/your-plugin-repo"
 
 [opencad]
-api_version = 3
+api_version = 5
+rustc_version = "__RUSTC_VERSION__"
+# release.yml fills these placeholders from the compiler, Cargo.lock and the
+# ocs_plugin_api build.
+acadrust_source = "__ACADRUST_SOURCE__"
+# The shape of the codec types the plugin reads (API 14 and later): a host
+# that writes another schema shows the plugin as Incompatible without
+# starting it. A plugin that exchanges none of them (API 90 and later,
+# `BuiltinPlugin::codec_free`) says "none" and fits every later host.
+wire_schema = "__WIRE_SCHEMA__"
 ribbon_order = 60
 command_prefixes = ["MP_"]
 xdata_apps = ["MYPLUGIN_RECORD"]
+# Optional: the format new drawings are first saved in until the user picks one
+# in Options, by its name in the Save As list.
+# default_save_format = "DWG 2018"

@@ -1,0 +1,127 @@
+# The messages and requests that change a drawing and make no undo step
+# (see undo_record_guard.rs). One name on each line; `#` starts a comment.
+# Remove a name when its handler gets an undo step. A new name needs a reason.
+
+# By design: the drawing is made, opened or saved. These are not edits.
+DocumentFile(FileOpened)
+Save(Finished)
+UnsavedDialog(Save)
+# Apply of the list of drawings at quit saves them.
+UnsavedDialog(Apply)
+Script(Line) during EXIT
+# ETRANSMIT/ARCHIVE answered Yes to saving the unsaved changes first.
+CommandLine(Submit) during ARCHIVE
+CommandLine(Submit) during ETRANSMIT
+Script(Pump)
+Tab(New)
+automation:new
+automation:open
+automation:save
+automation:run SAVEAS
+control:new
+control:save
+
+# By design: the second part of opening a drawing. The references on a server
+# load when the user allows it. An undo step is made only for a drawing that
+# already has some (`load_server_references`).
+Server(Allow)
+Server(AllowAlways)
+
+# By design: the identity of the drawing. Geometry Cleanup's Keep gives a
+# drawing with no FINGERPRINTGUID one, which names its kept errors in the
+# user profile, as a node graph file does. It is not an edit: an undo that
+# took it back would leave the kept errors with no drawing.
+GeometryCleanup(Keep)
+
+# By design: a live edit. The entity changes while the user draws or drags,
+# and the end of the command or of the grip edit completes one undo step
+# (`finish_live_entity_history`, `push_entity_group_history`).
+CommandInput during PLINE
+CommandLine(OptionPick) during PLINE
+ContextMenu(Pick)
+Grip(MenuPick)
+SetModifiers
+Viewport(LeftPressAt) during PLINE
+
+# By design: finishes an asynchronous `SolidOperation::EmbedPicture` read by
+# folding the filled frame into its placeholder's creation undo step
+# (`finish_live_entity_history`), or records a new undo step when other edits
+# landed in between.
+Background(PluginEmbedPictureRead)
+
+# By design: a cancelled command takes back what it placed, and a cancelled
+# grip edit puts back the entity that it changed.
+CommandLine(Escape)
+CommandLine(Escape) during BACTION
+
+# By design: view state. A viewport's stale saved view is corrected when
+# the viewport becomes active.
+Space(EnterViewport) during ALIGNSPACE
+
+# No undo step when the guard was added, and known then: a layout becomes
+# current (the first use of a layout also adds its viewport).
+Layout(Switch)
+automation:run TILEMODE
+control:layout_activate
+
+# No undo step when the guard was added, and known then: a typed command or
+# the linetype manager sets the current layer, colour or linetype. (The
+# palette and the ribbon record an undo step for these.)
+CommandInput LINETYPE
+Linetype(SetCurrent)
+Script(Line) -LINETYPE
+Script(Line) during LINETYPE
+automation:run CLAYER
+automation:run COLOR
+automation:run LINETYPE
+
+# Not examined when the guard was added. Each of these changed a drawing
+# with no undo step in its own message; a later message can have completed
+# one (a style manager records at Apply, a command at its end).
+
+# Style managers and their windows.
+CloseModal
+DimStyleDlg(Ok)
+Linetype(Copy)
+Linetype(Delete)
+Linetype(New)
+Linetype(SaveToLibrary)
+Linetype(Select)
+Linetype(Loaded)
+MLeaderStyleDlg(Ok)
+Ml(StyleEdit)
+Ml(StyleElementEdit)
+StyleRename(Commit)
+StyleRename(Start)
+TableStyle(CellEdit)
+TableStyle(DialogOpen)
+TableStyle(DialogSelect)
+TextStyleCard(NewOk)
+TextStyle(DialogCopy)
+
+# The block editor opens.
+BlockEdit(PickerApply)
+automation:run -BEDIT
+
+# Drawing variables, view state and plot settings.
+AnnoObject(ScaleToggle)
+Options(DispSilhChanged)
+Options(IsolinesChanged)
+Layer(Menu)
+Options(Close)
+Plot(Dlg)
+Ribbon(ToolClick)
+RenderMenu(SetRenderMode)
+Ribbon(TextHeightSubmit)
+Shortcut(Pressed)
+Viewport(SyncViewportAnnotationScale)
+Tab(Switch)
+automation:run FILLMODE
+automation:run INSUNITS
+automation:run MSLTSCALE
+automation:run ORTHOMODE
+automation:run REVCLOUD
+automation:run SETVAR
+automation:run TEXTSIZE
+control:plot
+control:xref_source_register

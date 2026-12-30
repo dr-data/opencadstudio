@@ -1,0 +1,775 @@
+//! Rebuilds the corridors of real drawings and compares them with what the
+//! host application built and stored in the same records. The drawings are
+//! not in the repository: `OCS_CIVIL_CORRIDOR_DIR` names a folder of them.
+
+use document::classes::ToolsetEntity;
+use document::classes::aec::civil::CorridorSection;
+use document::entities::ExtendedEntityData;
+use document::{Document, EntityType};
+use ocs_corridor::Subassembly;
+use ocs_model::entities::civil::{engine_tin, engine_tin_of};
+use ocs_model::entities::corridor::{rebuild, rebuild_drawn, Rebuilds, surface, surfaces as surface_handles, Note, Outcome, Rebuilt};
+
+/// The application's stations are stored to about this.
+const STATION: f64 = 2e-3;
+/// Between a rebuilt place in the drawing and the stored one: the length of
+/// an alignment is solved to about a millimetre.
+const PLACE: f64 = 2e-3;
+const SHAPE: f64 = 1e-6;
+
+fn same(ours: &Subassembly, theirs: &CorridorSection, within: f64) -> bool {
+    theirs.subassemblies.iter().any(|t| {
+        t.subassembly == ours.key
+            && t.points.len() == ours.shape.points.len()
+            && t.points.iter().zip(&ours.shape.points).all(|(t, o)| {
+                (t.offset - o.offset).abs() < within && (t.elevation - o.elevation).abs() < within
+            })
+            && t.links.len() == ours.shape.links.len()
+            && t.links
+                .iter()
+                .zip(&ours.shape.links)
+                .all(|(t, o)| t.points.iter().copied().eq(o.members.iter().copied()))
+    })
+}
+
+/// The worst distance, in plan and in elevation, between the vertices of the
+/// stored feature lines and the stored section points placed by the rebuilt
+/// baseline.
+fn placing(
+    data: &ToolsetEntity,
+    stored: &[CorridorSection],
+    built: &Rebuilt,
+) -> (usize, f64, f64) {
+    let (mut count, mut plan, mut height) = (0, 0f64, 0f64);
+    for (b, groups) in data.corridor_baselines().iter().enumerate() {
+        let line = &built.baselines[b].baseline;
+        for (station, p) in groups.iter().flatten().flatten() {
+            let near = stored
+                .iter()
+                .filter(|t| t.baseline == b && (t.station - station).abs() < STATION)
+                .flat_map(|t| t.subassemblies.iter().flat_map(|m| &m.points))
+                .filter_map(|q| line.world(q.station, q.offset, q.elevation))
+                .map(|w| ((w[0] - p.x).hypot(w[1] - p.y), (w[2] - p.z).abs()))
+                .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
+                .expect("a feature line vertex lies at a built station");
+            count += 1;
+            plan = plan.max(near.0);
+            height = height.max(near.1);
+        }
+    }
+    (count, plan, height)
+}
+
+/// Triangles of `ours` looked up in `theirs`: how many, the height nine in
+/// ten are within, and the part of the area `theirs` has not.
+fn levels(ours: &ocs_tin::Tin, theirs: &ocs_tin::Tin) -> (usize, f64, f64) {
+    let at = theirs.elevations();
+    let (mut off, mut area, mut bare) = (Vec::new(), 0.0, 0.0);
+    for [a, b, c] in ours.drawn_triangles() {
+        let own = 0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs();
+        area += own;
+        // The slivers of vertical faces are steeper than any place is exact.
+        if own < 0.02 {
+            continue;
+        }
+        match at.at((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0) {
+            Some(z) => off.push((z - (a.z + b.z + c.z) / 3.0).abs()),
+            None => bare += own,
+        }
+    }
+    off.sort_by(f64::total_cmp);
+    (off.len(), off.get(off.len() * 9 / 10).copied().unwrap_or(f64::MAX), bare / area)
+}
+
+#[test]
+fn corridors_match_what_the_application_built() {
+    let Some(dir) = std::env::var_os("OCS_CIVIL_CORRIDOR_DIR") else {
+        eprintln!(
+            "skipped: set OCS_CIVIL_CORRIDOR_DIR to a folder of drawings with built corridors"
+        );
+        return;
+    };
+    let (mut corridors, mut failures) = (0, Vec::new());
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_none_or(|e| !e.eq_ignore_ascii_case("dwg"))
+        {
+            continue;
+        }
+        let doc = Document::from(
+            document::io::dwg::DwgReader::from_file(&path)
+                .unwrap()
+                .read()
+                .unwrap(),
+        );
+        let rebuilds = Rebuilds::default();
+        for e in doc.entities() {
+            let EntityType::Extended(x) = e else { continue };
+            let ExtendedEntityData::Civil(data) = &x.data else {
+                continue;
+            };
+            let stored = data.corridor_sections();
+            if stored.is_empty() {
+                continue;
+            }
+            corridors += 1;
+            let name = format!(
+                "{} {:X}",
+                path.file_name().unwrap().to_string_lossy(),
+                x.common.handle.value()
+            );
+            let built = match rebuild(&doc, data) {
+                Ok(built) => built,
+                Err(e) => {
+                    failures.push(format!("{name}: refused, {e}"));
+                    continue;
+                }
+            };
+            let mut region = 0;
+            for (b, line) in built.baselines.iter().enumerate() {
+                for (r, made) in line.regions.iter().enumerate() {
+                    let theirs: Vec<_> = stored
+                        .iter()
+                        .filter(|s| s.baseline == b && s.region == region)
+                        .collect();
+                    let nodes = &line.baseline.regions[r].assembly.nodes;
+                    // What a target or superelevation the rebuild does not
+                    // follow reaches: a subassembly and all that hangs on it.
+                    let mut moved: Vec<bool> = Vec::new();
+                    for n in nodes {
+                        let own = built.notes.iter().any(|note| match note {
+                            Note::Targets(x, y, key) | Note::Superelevation(x, y, key) => {
+                                (*x, *y, *key) == (b, r, n.key)
+                            }
+                            _ => false,
+                        });
+                        moved.push(own || n.parent.is_some_and(|(p, _)| moved[p]));
+                    }
+                    // What follows a line or the ground is as exact as its
+                    // place is.
+                    let mut within: Vec<f64> = Vec::new();
+                    for n in nodes {
+                        let up = n.parent.map_or(SHAPE, |(p, _)| within[p]);
+                        within.push(if n.fit.is_some() { PLACE } else { up });
+                    }
+                    let (mut found, mut spare, mut fixed, mut right, mut kept) = (0, 0, 0, 0, 0);
+                    for s in &made.sections {
+                        let Some(t) = theirs
+                            .iter()
+                            .find(|t| (t.station - s.station).abs() < STATION)
+                        else {
+                            // Beside the end of a target the application
+                            // leaves out one of the two stations at times.
+                            let beside = |t: &&CorridorSection| (t.station - s.station).abs() < 0.0035;
+                            if theirs.iter().any(beside) {
+                                spare += 1;
+                                continue;
+                            }
+                            failures.push(format!(
+                                "{name}: region {region} has no station {}",
+                                s.station
+                            ));
+                            continue;
+                        };
+                        found += 1;
+                        for ((m, moved), within) in s.subassemblies.iter().zip(&moved).zip(&within) {
+                            let same = usize::from(same(m, t, *within));
+                            if *moved {
+                                kept += same;
+                            } else {
+                                fixed += 1;
+                                right += same;
+                                if same == 0 && fixed - right <= 4 {
+                                    let their = t.subassemblies.iter().find(|x| x.subassembly == m.key);
+                                    println!("  {:X} at {}: ours {}, stored {}", m.key, s.station, m.shape.points.iter().map(|p| format!("({:.4},{:.4})", p.offset, p.elevation)).collect::<String>(), their.map(|t| t.points.iter().map(|p| format!("({:.4},{:.4})", p.offset, p.elevation)).collect::<String>()).unwrap_or_default());
+                                }
+                            }
+                        }
+                    }
+                    let missing: Vec<f64> = theirs.iter().map(|t| t.station).filter(|t| !made.sections.iter().any(|s| (t - s.station).abs() < STATION)).collect();
+                    if !missing.is_empty() {
+                        failures.push(format!("{name}: region {region} lacks the stations {missing:.3?}"));
+                    }
+                    println!("{name} region {region}: {found} of {} stations, {spare} more; {right} of {fixed} subassemblies out of targets' reach, {kept} of {} within", theirs.len(), found * moved.iter().filter(|m| **m).count());
+                    if right != fixed {
+                        failures.push(format!(
+                            "{name}: region {region} differs in {} subassemblies",
+                            fixed - right
+                        ));
+                    }
+                    region += 1;
+                }
+            }
+            let one = built.baselines.iter().all(|b| b.regions.len() == 1);
+            let mut fits = built.baselines.iter().flat_map(|b| &b.baseline.regions).flat_map(|r| &r.assembly.nodes);
+            if built.notes.is_empty() && one && fits.all(|n| n.fit.is_none()) {
+                // Nothing changes the assembly here, and no line runs on
+                // into another region: the feature lines are the stored
+                // ones, vertex for vertex.
+                let codes = data.corridor_point_codes();
+                let mut theirs: Vec<(String, usize)> = Vec::new();
+                for groups in data.corridor_baselines() {
+                    for (code, runs) in groups.iter().enumerate() {
+                        let code = codes.get(code).cloned().unwrap_or_default();
+                        theirs.extend(runs.iter().map(|r| (code.clone(), r.len())));
+                    }
+                }
+                let mut ours: Vec<(String, usize)> = built.drawn().lines.iter().map(|(c, p)| (c.clone(), p.len())).collect();
+                theirs.sort();
+                ours.sort();
+                println!("{name}: feature lines {ours:?}, stored {theirs:?}");
+                if ours != theirs {
+                    failures.push(format!("{name}: other feature lines than the stored ones"));
+                }
+            }
+            let surfaces = surface_handles(data);
+            let stored_tins: Vec<_> = surfaces.iter().map(|h| engine_tin(&doc, *h)).collect();
+            // One that cannot be followed whole keeps what the file holds.
+            let kept = matches!(rebuild_drawn(&rebuilds, &doc, x.common.handle), Ok(Outcome::KeptBuilt { .. }));
+            if kept != built.loses() {
+                failures.push(format!("{name}: kept as built {kept}, with notes {:?}", built.notes));
+            }
+            for (h, theirs) in surfaces.iter().zip(stored_tins) {
+                let (Some(theirs), Some((_, ours))) = (theirs, surface(&doc, *h)) else { continue };
+                let (points, off, bare) = levels(&engine_tin_of(&ours), &theirs);
+                println!("{name}: surface {:X}, {points} triangles, nine in ten within {off:.4}, {:.2} % of the area not in the stored one", h.value(), bare * 100.0);
+                if off > 5e-3 || bare > 5e-3 {
+                    failures.push(format!("{name}: surface {:X} differs: {off} in elevation, {bare} of its area", h.value()));
+                }
+            }
+            let (count, plan, height) = placing(data, &stored, &built);
+            println!("{name}: {count} feature line vertices within {plan:.1e} in plan, {height:.1e} in elevation");
+            if plan > PLACE || height > 1e-6 {
+                failures.push(format!(
+                    "{name}: feature lines off by {plan} in plan, {height} in elevation"
+                ));
+            }
+        }
+        // Saved, the rebuilt corridors open with the sections and surfaces
+        // drawn here.
+        let mut saved = doc.clone();
+        let written = ocs_model::entities::corridor_write::write_drawn(&mut saved);
+        let bytes = document::io::dwg::DwgWriter::write_to_vec(&saved).unwrap();
+        let back = Document::from(document::io::dwg::DwgReader::from_stream(std::io::Cursor::new(bytes)).read().unwrap());
+        for e in doc.entities() {
+            let (h, EntityType::Extended(x)) = (e.common().handle, e) else { continue };
+            let ExtendedEntityData::Civil(data) = &x.data else { continue };
+            if ocs_model::entities::corridor::shown(&doc, data).is_none() {
+                continue;
+            }
+            let name = format!("{} {:X}", path.file_name().unwrap().to_string_lossy(), h.value());
+            if !written.contains(&h) {
+                failures.push(format!("{name}: not written"));
+                continue;
+            }
+            let Some(EntityType::Extended(y)) = back.get_entity(h) else { panic!("{name} is not in the file") };
+            let ExtendedEntityData::Civil(now) = &y.data else { panic!("{name} is not read") };
+            let built = rebuild(&doc, data).unwrap();
+            let made: Vec<_> = built.baselines.iter().flat_map(|b| &b.regions).flat_map(|r| &r.sections).collect();
+            let stored = now.corridor_sections();
+            let right = made.iter().zip(&stored).filter(|(s, t)| s.station == t.station && s.subassemblies.iter().all(|m| same(m, t, 1e-9))).count();
+            println!("{name}: saved with {right} of {} sections", made.len());
+            if right != made.len() || right != stored.len() || now.corridor_definition() != data.corridor_definition() {
+                failures.push(format!("{name}: saved with other sections or another definition"));
+            }
+            for s in surface_handles(data) {
+                let (Some((_, ours)), Some(theirs)) = (surface(&doc, s), engine_tin(&back, s)) else { continue };
+                let (_, off, bare) = levels(&engine_tin_of(&ours), &theirs);
+                if off > 1e-9 || bare > 1e-9 {
+                    failures.push(format!("{name}: surface {:X} saved with other triangles", s.value()));
+                }
+            }
+        }
+    }
+    assert!(corridors > 0, "no built corridor in the folder");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+mod invented {
+    use super::*;
+    use document::classes::aec::civil::pkt::{
+        chain, new_part_name, parameter_side, point_delta, PktPackage, PktSide,
+    };
+    use document::classes::aec::civil::{
+        add_alignment_with_curves, add_assembly, add_corridor, add_pkt_subassembly,
+        add_pkt_subassembly_on, add_profile, PktSource, VertexCurve,
+    };
+    use document::io::dwg::{DwgReader, DwgWriter};
+    use document::types::{DxfVersion, Vector2, Vector3};
+    use document::CadDocument;
+
+    /// A strip `width` wide that falls by `drop`.
+    fn strip(
+        name: &str,
+        width: &str,
+        drop: &str,
+        code: &'static [&'static str],
+    ) -> (PktPackage, PktSource) {
+        let mut p = PktPackage::new_package(name, &new_part_name(name));
+        p.parameters = vec![parameter_side(PktSide::Right)];
+        (p.flowchart, p.start) = chain(vec![
+            point_delta(1, "P1", None, None, "0", "0", &[]),
+            point_delta(
+                2,
+                "P2",
+                Some("P1"),
+                Some(("L1", &["Top"])),
+                width,
+                drop,
+                code,
+            ),
+        ]);
+        let path = format!("C:\\packages\\{name}.pkt");
+        let source = PktSource {
+            library: format!("[ \"{}\" ]", path.replace('\\', "\\\\")),
+            path,
+        };
+        (p, source)
+    }
+
+    /// A road of 200 with a curve in the middle, written to a drawing and
+    /// read back, rebuilt with nothing but its records.
+    #[test]
+    fn a_corridor_no_application_built() {
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let corners = [
+            Vector2::new(0.0, 0.0),
+            Vector2::new(100.0, 0.0),
+            Vector2::new(100.0, 100.0),
+        ];
+        let alignment =
+            add_alignment_with_curves(&mut doc, "Road", &corners, &[VertexCurve::Arc(40.0)], None)
+                .unwrap();
+        let length = 120.0 + 40.0 * std::f64::consts::FRAC_PI_2;
+        let profile = add_profile(
+            &mut doc,
+            alignment,
+            "Grade",
+            &[
+                Vector2::new(0.0, 50.0),
+                Vector2::new(90.0, 53.0),
+                Vector2::new(length, 50.0),
+            ],
+            &[30.0],
+            None,
+        )
+        .unwrap();
+        let assembly =
+            add_assembly(&mut doc, "Section", Vector3::new(300.0, 0.0, 0.0), None).unwrap();
+        let (lane, lane_source) = strip("Lane", "3.5", "-0.07", &["ETW"]);
+        let (side, side_source) = strip("Side", "2", "-1", &["Daylight"]);
+        for hand in [PktSide::Right, PktSide::Left] {
+            let inner = add_pkt_subassembly(
+                &mut doc,
+                assembly,
+                &format!("Lane {hand:?}"),
+                &lane_source,
+                &lane,
+                hand,
+                &[],
+                None,
+            )
+            .unwrap();
+            add_pkt_subassembly_on(
+                &mut doc,
+                inner,
+                1,
+                &format!("Side {hand:?}"),
+                &side_source,
+                &side,
+                hand,
+                &[],
+                None,
+            )
+            .unwrap();
+        }
+        let corridor = add_corridor(
+            &mut doc, "Corridor", "Baseline", "Region", alignment, profile, assembly, None,
+        )
+        .unwrap();
+
+        let bytes = DwgWriter::write_to_vec(&doc).unwrap();
+        let doc = Document::from(
+            DwgReader::from_stream(std::io::Cursor::new(bytes))
+                .read()
+                .unwrap(),
+        );
+        let Some(EntityType::Extended(x)) = doc.get_entity(corridor) else {
+            panic!("the corridor is in the drawing")
+        };
+        let ExtendedEntityData::Civil(data) = &x.data else {
+            panic!("the corridor reads as one")
+        };
+        assert!(
+            data.corridor_sections().is_empty(),
+            "nothing is built in the file"
+        );
+
+        let built = rebuild(&doc, data).unwrap();
+        assert_eq!(built.notes, []);
+        let line = &built.baselines[0];
+        let sections = &line.regions[0].sections;
+        let at = |s: f64| {
+            sections
+                .iter()
+                .find(|x| (x.station - s).abs() < 1e-6)
+                .unwrap()
+        };
+        // A new region counts 25 along the alignment and 10 along the
+        // vertical curve (75 to 105), and adds no geometry points.
+        let want = [
+            0.0, 25.0, 50.0, 75.0, 80.0, 90.0, 100.0, 125.0, 150.0, 175.0, length,
+        ];
+        assert_eq!(sections.len(), want.len());
+        want.iter()
+            .for_each(|s| assert!((at(*s).station - s).abs() < 1e-6));
+        // The right side's outer point: 5.5 out and 1.07 down.
+        let outer = |s: f64, side: f64| {
+            let points = at(s)
+                .subassemblies
+                .iter()
+                .flat_map(|m| &m.shape.points)
+                .filter(|p| p.codes.iter().any(|c| c == "Daylight"));
+            let p = points.into_iter().find(|p| p.offset * side > 0.0).unwrap();
+            line.baseline.world(s, p.offset, p.elevation).unwrap()
+        };
+        let near = |got: [f64; 3], want: [f64; 3]| {
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3),
+                "{got:?} is not {want:?}"
+            )
+        };
+        near(outer(0.0, 1.0), [0.0, -5.5, 48.93]);
+        near(outer(0.0, -1.0), [0.0, 5.5, 48.93]);
+        // 15 into the curve, whose center is at (60, 40).
+        let t = 15.0f64 / 40.0;
+        near(
+            outer(75.0, 1.0),
+            [60.0 + 45.5 * t.sin(), 40.0 - 45.5 * t.cos(), 51.43],
+        );
+        near(outer(length, 1.0), [105.5, 100.0, 48.93]);
+
+        // Drawn from memory: nothing before the rebuild, the links and the
+        // feature lines after it, and the records as they were.
+        let draws = |doc: &Document| {
+            let Some(EntityType::Extended(x)) = doc.get_entity(corridor) else { panic!("the corridor is in the drawing") };
+            let ExtendedEntityData::Civil(data) = &x.data else { panic!("the corridor reads as one") };
+            ocs_model::entities::civil::decoded(data, corridor.value(), doc).unwrap().polylines.len()
+        };
+        assert_eq!(draws(&doc), 0);
+        let before = DwgWriter::write_to_vec(&doc).unwrap();
+        let rebuilds = Rebuilds::default();
+        assert_eq!(rebuild_drawn(&rebuilds, &doc, corridor), Ok(Outcome::Rebuilt { sections: want.len(), notes: vec![], left: vec![] }));
+        let drawn = line_count(&built);
+        assert_eq!(drawn, (4 * want.len(), 4));
+        assert_eq!(draws(&doc), drawn.0 + drawn.1);
+        assert_eq!(DwgWriter::write_to_vec(&doc).unwrap(), before, "the drawing did not change");
+
+        // The copy a save writes holds what is drawn, and opens built.
+        let mut saved = doc.clone();
+        assert_eq!(ocs_model::entities::corridor_write::write_drawn(&mut saved), [corridor]);
+        let bytes = DwgWriter::write_to_vec(&saved).unwrap();
+        let back = Document::from(DwgReader::from_stream(std::io::Cursor::new(bytes)).read().unwrap());
+        let Some(EntityType::Extended(x)) = back.get_entity(corridor) else { panic!("the corridor is in the file") };
+        let ExtendedEntityData::Civil(data) = &x.data else { panic!("the corridor reads as one") };
+        assert!(ocs_model::entities::corridor::is_built(data));
+        let made = built.baselines[0].regions.iter().flat_map(|r| &r.sections);
+        let stored = data.corridor_sections();
+        assert_eq!(stored.len(), want.len());
+        for (s, t) in made.zip(&stored) {
+            assert_eq!(s.station, t.station);
+            assert!(s.subassemblies.iter().all(|m| same(m, t, 1e-9)));
+        }
+        // Drawn without a rebuild, and built again to the same.
+        assert!(draws(&back) > 0);
+        assert_eq!(rebuild(&back, data).unwrap(), built);
+
+        // Another profile: the result no longer holds; the old one back, it does.
+        let mut edited = doc;
+        let old = edited.get_entity(profile).unwrap().clone();
+        let raised = [Vector2::new(0.0, 60.0), Vector2::new(length, 60.0)];
+        document::classes::aec::civil::set_profile_pvis(&mut edited, profile, &raised, &[]).unwrap();
+        assert_eq!(draws(&edited), 0);
+        *edited.get_entity_mut(profile).unwrap() = old;
+        assert_eq!(draws(&edited), drawn.0 + drawn.1);
+    }
+
+    fn line_count(built: &Rebuilt) -> (usize, usize) {
+        let drawn = built.drawn();
+        (drawn.links.len(), drawn.lines.len())
+    }
+
+    /// A lane whose width runs to a polyline: the edge is on it, its corner
+    /// is a station, and moving it undoes what was drawn.
+    #[test]
+    fn a_width_runs_to_its_target() {
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let straight = [Vector2::new(0.0, 0.0), Vector2::new(100.0, 0.0)];
+        let alignment = add_alignment_with_curves(&mut doc, "Road", &straight, &[], None).unwrap();
+        let level = [Vector2::new(0.0, 50.0), Vector2::new(100.0, 50.0)];
+        let profile = add_profile(&mut doc, alignment, "Grade", &level, &[], None).unwrap();
+        let assembly = add_assembly(&mut doc, "Section", Vector3::new(300.0, 0.0, 0.0), None).unwrap();
+        let (lane, source) = strip("Lane", "3.5", "-0.07", &["ETW"]);
+        let part = add_pkt_subassembly(&mut doc, assembly, "Lane", &source, &lane, PktSide::Right, &[], None).unwrap();
+        let corridor = add_corridor(&mut doc, "Corridor", "B", "R", alignment, profile, assembly, None).unwrap();
+        // To the right of the road: 5 away, then widening to 8 from 40 on.
+        let mut edge = document::entities::LwPolyline::new();
+        for (x, y) in [(-1.0, -5.0), (40.0, -5.0), (101.0, -8.05)] {
+            edge.add_point(Vector2::new(x, y));
+        }
+        let edge = doc.add_entity(EntityType::LwPolyline(edge)).unwrap();
+        let mut doc = Document::from(doc);
+        let arch = |doc: &Document| {
+            let Some(EntityType::Extended(x)) = doc.get_entity(corridor) else { panic!("the corridor is in the drawing") };
+            let ExtendedEntityData::Civil(data) = &x.data else { panic!("the corridor reads as one") };
+            data.clone()
+        };
+        let target = document::classes::aec::civil::RegionTarget {
+            subassembly: part.value(),
+            name: "Edge".into(),
+            kind: document::classes::aec::civil::TargetKind::Offset,
+            objects: vec![edge.value()],
+            farthest: false,
+        };
+        let mut definition = arch(&doc).corridor_definition().unwrap();
+        assert_eq!(definition.baselines[0].regions[0].targets, []);
+        document::classes::aec::civil::create::set_corridor_region_targets(&mut doc, corridor, 0, &[target]).unwrap();
+        definition = arch(&doc).corridor_definition().unwrap();
+        assert_eq!(definition.baselines[0].regions[0].targets.len(), 1);
+
+        let built = rebuild(&doc, &arch(&doc)).unwrap();
+        assert_eq!(built.notes, []);
+        for s in &built.baselines[0].regions[0].sections {
+            let points = &s.subassemblies[0].shape.points;
+            let want = 5.0 + (s.station - 40.0).max(0.0) * 0.05;
+            assert!((points[1].offset - want).abs() < 1e-9, "at {}: {points:?}", s.station);
+            assert!((points[1].elevation + 0.02 * want).abs() < 1e-9, "the lane keeps its slope");
+        }
+
+        let drawn = |doc: &Document| ocs_model::entities::corridor::shown(doc, &arch(doc)).is_some();
+        let rebuilds = Rebuilds::default();
+        assert!(matches!(rebuild_drawn(&rebuilds, &doc, corridor), Ok(Outcome::Rebuilt { .. })));
+        assert!(drawn(&doc));
+        let Some(EntityType::LwPolyline(line)) = doc.get_entity_mut(edge) else { panic!("the edge is a polyline") };
+        line.vertices[2].location.y = -9.0;
+        assert!(!drawn(&doc), "the target moved");
+    }
+
+    /// A lane whose width runs to an alignment: a line, a curve and a line,
+    /// one with spirals, and one that ends halfway. Editing it undoes what
+    /// was drawn.
+    #[test]
+    fn a_width_runs_to_an_alignment() {
+        use document::classes::aec::civil::create::set_alignment_elements;
+        use ocs_model::entities::corridor_edit;
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let straight = [Vector2::new(0.0, 0.0), Vector2::new(100.0, 0.0)];
+        let road = add_alignment_with_curves(&mut doc, "Road", &straight, &[], None).unwrap();
+        let level = [Vector2::new(0.0, 50.0), Vector2::new(100.0, 50.0)];
+        let profile = add_profile(&mut doc, road, "Grade", &level, &[], None).unwrap();
+        let assembly = add_assembly(&mut doc, "Section", Vector3::new(300.0, 0.0, 0.0), None).unwrap();
+        let (lane, source) = strip("Lane", "3.5", "-0.07", &["ETW"]);
+        let part = add_pkt_subassembly(&mut doc, assembly, "Lane", &source, &lane, PktSide::Right, &[], None).unwrap();
+        let corridor = add_corridor(&mut doc, "Corridor", "B", "R", road, profile, assembly, None).unwrap();
+        // To the right of the road, 5 away, then off at 1 in 4 from `turn` on.
+        let bent = |turn: f64| [Vector2::new(-20.0, -5.0), Vector2::new(turn, -5.0), Vector2::new(turn + 100.0, -30.0)];
+        let ramp = add_alignment_with_curves(&mut doc, "Ramp", &bent(50.0), &[VertexCurve::Arc(60.0)], None).unwrap();
+        let short = [Vector2::new(-20.0, -5.0), Vector2::new(50.0, -5.0)];
+        let short = add_alignment_with_curves(&mut doc, "Short", &short, &[], None).unwrap();
+        let mut doc = Document::from(doc);
+        let arch = |doc: &Document| {
+            let Some(EntityType::Extended(x)) = doc.get_entity(corridor) else { panic!("the corridor is in the drawing") };
+            let ExtendedEntityData::Civil(data) = &x.data else { panic!("the corridor reads as one") };
+            data.clone()
+        };
+        let follow = |doc: &mut Document, line: document::Handle| {
+            let mut definition = arch(doc).corridor_definition().unwrap();
+            let region = &mut definition.baselines[0].regions[0];
+            region.frequency.along_tangents = 5.0;
+            region.frequency.at_offset_target_geometry_points = true;
+            region.targets = vec![document::classes::aec::civil::RegionTarget {
+                subassembly: part.value(),
+                name: "TargetHA".into(),
+                kind: document::classes::aec::civil::TargetKind::Offset,
+                objects: vec![line.value()],
+                farthest: true,
+            }];
+            corridor_edit::change(doc, corridor, &definition).unwrap().write(doc).unwrap();
+        };
+        // The stations, each with the width checked, and the notes.
+        let check = |doc: &Document, width: &dyn Fn(f64) -> f64, within: f64| {
+            let built = rebuild(doc, &arch(doc)).unwrap();
+            let mut stations = Vec::new();
+            for s in &built.baselines[0].regions[0].sections {
+                let edge = &s.subassemblies[0].shape.points[1];
+                let want = width(s.station);
+                assert!((edge.offset - want).abs() < within, "at {}: {} is not {want}", s.station, edge.offset);
+                assert!((edge.elevation + 0.02 * edge.offset).abs() < 1e-9, "the lane keeps its slope");
+                stations.push(s.station);
+            }
+            (stations, built.notes)
+        };
+        let has = |stations: &[f64], s: f64| stations.iter().any(|t| (t - s).abs() < 1e-3);
+        let theta = 0.25f64.atan();
+
+        // The curve starts its tangent length before the turn.
+        let curved = |turn: f64| {
+            let start = turn - 60.0 * (theta / 2.0).tan();
+            let end = start + 60.0 * theta.sin();
+            let width = move |s: f64| match s {
+                s if s <= start => 5.0,
+                s if s < end => 65.0 - (3600.0 - (s - start).powi(2)).sqrt(),
+                s => 5.0 + (s - turn) / 4.0,
+            };
+            (width, [start, start + 60.0 * (theta / 2.0).sin(), end])
+        };
+        follow(&mut doc, ramp);
+        let (width, corners) = curved(50.0);
+        let (stations, notes) = check(&doc, &width, 1e-6);
+        assert_eq!(notes, []);
+        // Those of the curve: its ends, and its middle, which lies square to
+        // the road at its own place along it.
+        for s in corners {
+            assert!(has(&stations, s), "{s} is not in {stations:?}");
+        }
+        let rebuilds = Rebuilds::default();
+        let drawn = |doc: &Document| ocs_model::entities::corridor::shown(doc, &arch(doc)).is_some();
+        assert!(matches!(rebuild_drawn(&rebuilds, &doc, corridor), Ok(Outcome::Rebuilt { .. })));
+        assert!(drawn(&doc));
+        set_alignment_elements(&mut doc, ramp, &bent(30.0), &[VertexCurve::Arc(60.0)]).unwrap();
+        assert!(!drawn(&doc), "the ramp moved");
+        assert_eq!(check(&doc, &curved(30.0).0, 1e-6).1, []);
+
+        // With spirals of 30 to a curve of radius 200, by the series of the
+        // clothoid. The corners in the spirals are their ends alone.
+        let (l, r) = (30.0f64, 200.0f64);
+        let clothoid = |s: f64| {
+            let t = s * s / (2.0 * r * l);
+            (s * (1.0 - t * t / 10.0 + t.powi(4) / 216.0), s * (t / 3.0 - t.powi(3) / 42.0 + t.powi(5) / 1320.0))
+        };
+        let (x, y) = clothoid(l);
+        let half = l / (2.0 * r);
+        let (aside, ahead) = (y - r * (1.0 - half.cos()), x - r * half.sin());
+        let start = 60.0 - (r + aside) * (theta / 2.0).tan() - ahead;
+        set_alignment_elements(&mut doc, ramp, &bent(60.0), &[VertexCurve::SpiralCurveSpiral { spiral_in: l, radius: r, spiral_out: l }]).unwrap();
+        let width = |s: f64| match s - start {
+            d if d <= 0.0 => 5.0,
+            d if d < x => {
+                let (mut a, mut b) = (0.0, l);
+                for _ in 0..60 {
+                    let m = (a + b) / 2.0;
+                    if clothoid(m).0 < d { a = m } else { b = m }
+                }
+                5.0 + clothoid(a).1
+            }
+            d => {
+                // The curve, about its center.
+                let c = r + aside;
+                let end = ahead + r * (theta - half).sin();
+                if d <= end { 5.0 + c - (r * r - (d - ahead).powi(2)).sqrt() } else { f64::NAN }
+            }
+        };
+        let built = rebuild(&doc, &arch(&doc)).unwrap();
+        assert_eq!(built.notes, []);
+        let mut seen = 0;
+        for s in &built.baselines[0].regions[0].sections {
+            let (edge, want) = (s.subassemblies[0].shape.points[1].offset, width(s.station));
+            if want.is_finite() {
+                // Between the points a spiral is given by, an arc.
+                assert!((edge - want).abs() < 2e-5, "at {}: {edge} is not {want}", s.station);
+                seen += usize::from(s.station > start && s.station < start + x);
+            }
+        }
+        assert!(seen >= 5, "{seen} sections on the first spiral");
+        let stations: Vec<f64> = built.baselines[0].regions[0].sections.iter().map(|s| s.station).collect();
+        assert!(has(&stations, start) && has(&stations, start + x), "{stations:?}");
+        assert!(stations.len() < 21 + 8, "a spiral adds its ends alone: {stations:?}");
+
+        follow(&mut doc, short);
+        let (_, notes) = check(&doc, &|s| if s <= 50.0 { 5.0 } else { 3.5 }, 1e-9);
+        assert_eq!(notes, [Note::Short(0, 0, part.value())]);
+    }
+
+    /// A lane whose edge takes its level from a line: a 3D polyline that
+    /// ends halfway, the same one going on, and a feature line. Raising
+    /// either undoes what was drawn.
+    #[test]
+    fn an_edge_takes_the_level_of_its_target() {
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let straight = [Vector2::new(0.0, 0.0), Vector2::new(100.0, 0.0)];
+        let alignment = add_alignment_with_curves(&mut doc, "Road", &straight, &[], None).unwrap();
+        let level = [Vector2::new(0.0, 50.0), Vector2::new(100.0, 50.0)];
+        let profile = add_profile(&mut doc, alignment, "Grade", &level, &[], None).unwrap();
+        let assembly = add_assembly(&mut doc, "Section", Vector3::new(300.0, 0.0, 0.0), None).unwrap();
+        let (lane, source) = strip("Lane", "3.5", "-0.07", &["ETW"]);
+        let part = add_pkt_subassembly(&mut doc, assembly, "Lane", &source, &lane, PktSide::Right, &[], None).unwrap();
+        let corridor = add_corridor(&mut doc, "Corridor", "B", "R", alignment, profile, assembly, None).unwrap();
+        // To the right of the road, from 50 up 2 %, as far as station 50.
+        let string = document::entities::Polyline3D::from_points(vec![Vector3::new(0.0, -5.0, 50.0), Vector3::new(50.0, -5.0, 51.0)]);
+        let string = doc.add_entity(EntityType::Polyline3D(Box::new(string))).unwrap();
+        let site = document::classes::aec::civil::create::add_site(&mut doc, "Site", "").unwrap();
+        let vertices = |rise: f64| {
+            let at = |x: f64, z: f64| document::classes::aec::civil::create::FeatureLineVertex { point: Vector3::new(x, -6.0, z), bulge: 0.0, elevation_point: false };
+            [at(-1.0, 50.0), at(101.0, 50.0 + rise)]
+        };
+        let feature = document::classes::aec::civil::create::add_feature_line_vertices(&mut doc, site, "Kerb", &vertices(1.02), None).unwrap();
+        let mut doc = Document::from(doc);
+        let arch = |doc: &Document| {
+            let Some(EntityType::Extended(x)) = doc.get_entity(corridor) else { panic!("the corridor is in the drawing") };
+            let ExtendedEntityData::Civil(data) = &x.data else { panic!("the corridor reads as one") };
+            data.clone()
+        };
+        let follow = |doc: &mut Document, line: document::Handle| {
+            let target = document::classes::aec::civil::RegionTarget {
+                subassembly: part.value(),
+                name: "TargetVA".into(),
+                kind: document::classes::aec::civil::TargetKind::Elevation,
+                objects: vec![line.value()],
+                farthest: true,
+            };
+            document::classes::aec::civil::create::set_corridor_region_targets(doc, corridor, 0, &[target]).unwrap();
+        };
+        let check = |doc: &Document, edge: &dyn Fn(f64) -> f64| {
+            let built = rebuild(doc, &arch(doc)).unwrap();
+            let sections = &built.baselines[0].regions[0].sections;
+            assert!(sections.iter().any(|s| s.station < 50.0) && sections.iter().any(|s| s.station > 50.0));
+            for s in sections {
+                let points = &s.subassemblies[0].shape.points;
+                assert!((points[1].offset - 3.5).abs() < 1e-9, "the lane keeps its width");
+                assert!((points[1].elevation - edge(s.station)).abs() < 1e-9, "at {}: {points:?}", s.station);
+                assert_eq!((points[0].offset, points[0].elevation), (0.0, 0.0));
+            }
+            built.notes
+        };
+        let rebuilds = Rebuilds::default();
+        let drawn = |doc: &Document| ocs_model::entities::corridor::shown(doc, &arch(doc)).is_some();
+
+        follow(&mut doc, string);
+        let half = check(&doc, &|s| if s <= 50.0 { 0.02 * s } else { -0.07 });
+        assert_eq!(half, [Note::Short(0, 0, part.value())]);
+        let Ok(Outcome::Rebuilt { notes, .. }) = rebuild_drawn(&rebuilds, &doc, corridor) else { panic!("it is rebuilt") };
+        assert_eq!(notes, half);
+        assert!(drawn(&doc));
+        let Some(EntityType::Polyline3D(line)) = doc.get_entity_mut(string) else { panic!("the string is a 3D polyline") };
+        line.vertices[1].position.z = 50.5;
+        line.add_vertex(Vector3::new(100.0, -5.0, 49.5));
+        assert!(!drawn(&doc), "the string changed");
+        assert_eq!(check(&doc, &|s| if s <= 50.0 { 0.01 * s } else { 0.5 - 0.02 * (s - 50.0) }), []);
+
+        follow(&mut doc, feature);
+        assert_eq!(check(&doc, &|s| 0.01 * (s + 1.0)), []);
+        assert!(matches!(rebuild_drawn(&rebuilds, &doc, corridor), Ok(Outcome::Rebuilt { .. })));
+        assert!(drawn(&doc));
+        document::classes::aec::civil::create::set_feature_line_vertices(&mut doc, feature, &vertices(2.04)).unwrap();
+        assert!(!drawn(&doc), "the feature line rose");
+        assert_eq!(check(&doc, &|s| 0.02 * (s + 1.0)), []);
+        document::classes::aec::civil::create::set_feature_line_vertices(&mut doc, feature, &vertices(1.02)).unwrap();
+        assert!(drawn(&doc), "and is back");
+    }
+}

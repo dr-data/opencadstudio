@@ -1,0 +1,227 @@
+name: Tests
+
+# Runs the workspace tests on every push to main and on every pull request,
+# on Linux and Windows; macOS runs on pushes to main only, since its 7 GB
+# runner swaps through the main crate's test build (#3059). A separate lint job
+# reports rustfmt and clippy results without blocking merges, a health job
+# reports code-health deltas, the architecture job blocks new upward layer
+# dependencies (docs/architecture/RULES.md), an audit job reports advisories,
+# licences and dependency sources (informational: a new advisory upstream must
+# not turn every pull request red) and a scripts job runs the release and site
+# check scripts.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04","windows-latest","macos-15"]') }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The same libraries the Linux release build needs (windowing, GL,
+      # fonts); the packaging tools are left out.
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype6-dev
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # LC_ALL=C: a few tests compare English message text. The GPU-backed
+      # tests are #[ignore]d and need an adapter, so they do not run here.
+      - name: cargo test
+        env:
+          LC_ALL: C
+        run: cargo test --workspace --locked
+
+      - name: Runner memory (macOS)
+        if: always() && runner.os == 'macOS'
+        run: sysctl hw.memsize vm.swapusage
+
+  lint:
+    name: lint
+    runs-on: ubuntu-22.04
+    # Non-blocking: the tree is not rustfmt-clean and a touched file carries
+    # its old diffs, so a blocking check would fail pull requests for lines
+    # they never changed. The checks report in the log and the summary.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The first parent of a pull request's merge commit is its base,
+          # for the list of files the pull request touches.
+          fetch-depth: 2
+
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype6-dev
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: cargo fmt --check
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --locked
+
+      # Reports a file built on the UI kit that gains generic iced colours or literal
+      # sizes (see src/ui/kit/mod.rs); the counts in
+      # docs/ui/audit_counts.txt only go down.
+      - name: kit audit
+        continue-on-error: true
+        run: sh docs/ui/audit_counts.sh --check
+
+      # The whole tree has too many warnings for a list to help, so the
+      # summary shows only those in the files this pull request touches.
+      - name: Warnings in the files this pull request touches
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          cargo clippy --workspace --all-targets --locked --message-format=json > "$RUNNER_TEMP/clippy.json" || true
+          cargo fmt --all -- --check -l > "$RUNNER_TEMP/fmt.txt" || true
+          git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed.txt"
+          python3 scripts/health.py lint "$RUNNER_TEMP/clippy.json" "$RUNNER_TEMP/fmt.txt" "$RUNNER_TEMP/changed.txt" --markdown >> "$GITHUB_STEP_SUMMARY"
+
+  audit:
+    name: security audit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: cargo audit
+        continue-on-error: true
+        run: cargo audit
+      # Checks advisories, licences, duplicate crates and git sources against
+      # deny.toml, which lists, with a reason, each advisory that cannot be
+      # fixed yet. Informational for now: a failure does not block.
+      - name: cargo deny
+        continue-on-error: true
+        run: cargo deny --locked check
+
+  scripts:
+    name: check scripts
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      # `scripts/test_site.py` already invokes `scripts/test_site.cjs` against
+      # its freshly assembled site directory.
+      - name: Run repository script checks
+        run: |
+          python3 scripts/test_release.py
+          python3 scripts/test_site.py
+
+      # Informational until pre-existing duplicate keys / missing entries in
+      # src/locale_catalog.rs are regenerated and cleaned up.
+      - name: Locale catalog check (informational)
+        continue-on-error: true
+        run: python3 scripts/test_locales.py
+
+  architecture:
+    name: architecture
+    runs-on: ubuntu-22.04
+    # Fails when a change adds an upward dependency between the module layers
+    # (docs/architecture/RULES.md): the existing ones are left to be removed,
+    # but no new one gets in. The base is the merge commit's first parent for
+    # a pull request and the previous commit for a push to main.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+
+      - name: Tool tests
+        run: python3 scripts/test_arch_check.py
+
+      - name: No new upward dependency
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          python3 scripts/arch_check.py diff "$RUNNER_TEMP/base" --markdown >> "$GITHUB_STEP_SUMMARY" || true
+          python3 scripts/arch_check.py diff "$RUNNER_TEMP/base"
+
+  health:
+    name: health (informational)
+    runs-on: ubuntu-22.04
+    # Compares a pull request with the commit it merges into on the source
+    # measures in docs/architecture/HEALTH.md (upward dependencies, module
+    # pairs that use each other, large files and functions, panic sites,
+    # undocumented unsafe, test functions) and lists what got better and what
+    # got worse, plus edited files that have no tests yet, in
+    # the job summary and as warnings on the lines. Like the lint job it never
+    # fails: every step carries continue-on-error.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # A pull request checks out its merge commit; its first parent is
+          # the base the report compares against.
+          fetch-depth: 2
+
+      - name: Tool tests
+        id: tool_tests
+        continue-on-error: true
+        run: |
+          python3 scripts/test_arch_check.py
+          python3 scripts/test_health.py
+
+      # The job stays green (it never fails a pull request), but a failure of
+      # the report's own tests is shown, since the report may then be wrong.
+      - name: Report a tool test failure
+        if: steps.tool_tests.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          echo "::warning::The tests of scripts/arch_check.py or scripts/health.py failed (see the Tool tests step); the report below may be wrong."
+          echo "**The report's own tests failed** (see the Tool tests step), so the report below may be wrong." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: What this pull request changes
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          # Files with no tests as of the last release, published by the wiki
+          # job; before the first such release the list is empty.
+          curl -fsSL "https://raw.githubusercontent.com/wiki/${GITHUB_REPOSITORY}/health/untested.json" \
+            -o "$RUNNER_TEMP/untested.json" || echo "[]" > "$RUNNER_TEMP/untested.json"
+          python3 scripts/health.py diff "$RUNNER_TEMP/base" --markdown --untested "$RUNNER_TEMP/untested.json" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/health.py diff "$RUNNER_TEMP/base"
+
+      - name: Upward dependencies
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        run: python3 scripts/arch_check.py report --markdown >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,31 @@
+[package]
+name = "ocs_session"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Open CAD Studio's drawing session: the document being edited and the layout and viewport the user works in, without the renderer, the commands or the UI."
+publish = false
+
+[features]
+# Set by the scene's and the application's tests: the helpers they share
+# with the session's own tests become part of the build.
+test-hooks = []
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+ocs_model = { path = "../ocs_model" }
+ocs_expr = { path = "../ocs_expr" }
+rustc-hash = "2"
+glam = { version = "0.34", features = ["bytemuck"] }
+ocs_geom = { path = "../ocs_geom" }
+ocs_constraints = { path = "../ocs_constraints" }
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "65e206f6865d644edc8f5ab3cb774af8a62728b7", features = ["serde", "mline-pilot", "toolsets"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }

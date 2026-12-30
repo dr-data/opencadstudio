@@ -1,9 +1,14 @@
-use super::*;
-use super::super::document::{DynComponent, DynFieldEntry};
+use super::super::tab_document::{DynComponent, DynFieldEntry};
 use super::super::Message;
-use iced::widget::{button, canvas, column, container, mouse_area, row, text, tooltip};
-use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Theme};
-use std::time::Duration;
+use super::*;
+use iced::widget::{button, column, container, mouse_area, row, text, tooltip};
+use iced::{Background, Border, Element, Length, Theme};
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::PaneMsg;
+use crate::ui::messages::StatusBarMsg;
+use crate::ui::messages::PanelsMsg;
+use crate::ui::messages::SpaceMsg;
+use crate::ui::messages::RenderMenuMsg;
 
 fn viewport_tooltip<'a>(
     control: impl Into<Element<'a, Message>>,
@@ -11,301 +16,233 @@ fn viewport_tooltip<'a>(
     command: &'static str,
 ) -> Element<'a, Message> {
     let text = format!("{title}\n{} {command}", crate::t!("Command:"));
-    tooltip(
+    crate::ui::kit::tooltip_gap(
         control,
-        crate::ui::ribbon::tooltip_content(text),
+        text,
         tooltip::Position::Bottom,
+        crate::ui::style::ribbon_metrics::TIP_GAP,
     )
-    .gap(6.0)
-    .delay(Duration::from_millis(400))
-    .style(crate::ui::ribbon::tooltip_style)
-    .into()
 }
 
-#[derive(Clone, Copy)]
-struct RenderModePreview {
-    mode: acadrust::entities::ViewportRenderMode,
+// ── Viewport control bar: the prototype's measurements ─────────────────────
+//
+// iced draws a border inside its container, so the 1 px border is part of
+// the bar's padding: 1 px top and bottom, 1 + 3 px left and right.
+
+/// Height of the bar: 22 px of content and the 1 px border top and bottom.
+const VP_BAR_H: f32 = 24.0;
+/// The bar's border width.
+const VP_BORDER: f32 = 1.0;
+/// Room between the border and the first / last item.
+const VP_PAD_X: f32 = 3.0;
+/// Space between items (no separators).
+const VP_GAP: f32 = 2.0;
+/// Corner radius of the bar.
+const VP_BAR_RADIUS: f32 = 3.0;
+/// Opacity of the bar's background over the drawing.
+const VP_BAR_ALPHA: f32 = 0.88;
+/// Side of an icon button.
+const VP_BTN: f32 = 20.0;
+/// Icon size inside a button.
+const VP_ICON: f32 = 16.0;
+/// Corner radius of a lit or hovered button.
+const VP_BTN_RADIUS: f32 = 2.0;
+/// Height of the visual-style picker head and its side padding.
+const VP_PICKER_H: f32 = 20.0;
+const VP_PICKER_PAD_X: f32 = 6.0;
+/// Gap between the picker's text and its arrow.
+const VP_PICKER_GAP: f32 = 6.0;
+/// Text size of the picker and its flyout (whole pixels).
+const VP_TEXT: f32 = crate::ui::style::text::UI;
+/// Line height of that text, in whole pixels.
+const VP_TEXT_LINE: f32 = crate::ui::style::text::UI_LINE;
+/// The flyout: row height, the check-mark column, the right padding, the
+/// vertical padding of the frame and how far below the head it opens.
+const VP_MENU_ROW_H: f32 = 22.0;
+const VP_MENU_CHECK_W: f32 = 26.0;
+const VP_MENU_PAD_R: f32 = 16.0;
+const VP_MENU_PAD_Y: f32 = 3.0;
+const VP_MENU_OFFSET: f32 = 3.0;
+/// Narrowest flyout.
+const VP_MENU_MIN_W: f32 = 180.0;
+/// How far the danger colour tints the close button's hover.
+const VP_DANGER_TINT: f32 = 0.25;
+/// Distance of the bar from the drawing area's top-left corner.
+pub(super) const VP_INSET: f32 = 6.0;
+
+/// Width of the visual-style flyout for `labels`: the longest name plus the
+/// check column, the right padding and the frame's border.
+fn vp_menu_width<'a>(labels: impl Iterator<Item = &'a str>) -> f32 {
+    crate::ui::style::common::dropdown_popup_width(
+        labels,
+        VP_TEXT,
+        VP_MENU_CHECK_W + VP_MENU_PAD_R + 2.0 * VP_BORDER,
+        VP_MENU_MIN_W,
+    )
 }
 
-impl canvas::Program<Message> for RenderModePreview {
-    type State = ();
+/// Background of a highlighted flyout row: the palette's `row_selected`
+/// (the accent at 38 % over the panel).
+pub(crate) fn vp_row_selected(theme: &Theme) -> iced::Color {
+    crate::ui::style::chrome::row_selected(theme)
+}
 
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &iced::Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-    
-        use acadrust::entities::ViewportRenderMode as M;
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let palette = theme.palette();
-        let ink = palette.background.base.text.scale_alpha(0.86);
-        let faint = ink.scale_alpha(0.34);
-        let accent = palette.primary.base.color;
-        let face = palette.primary.weak.color.scale_alpha(0.72);
-        let face_alt = palette.primary.strong.color.scale_alpha(0.64);
-        let edge = if self.mode == M::Wireframe3D { accent } else { ink };
-        let shaded = matches!(
-            self.mode,
-            M::FlatShaded
-                | M::GouraudShaded
-                | M::FlatShadedWithEdges
-                | M::GouraudShadedWithEdges
-        );
-        let flat = matches!(self.mode, M::FlatShaded | M::FlatShadedWithEdges);
-        let smooth = matches!(self.mode, M::GouraudShaded | M::GouraudShadedWithEdges);
-        let with_edges = matches!(
-            self.mode,
-            M::Wireframe2D
-                | M::Wireframe3D
-                | M::HiddenLine
-                | M::FlatShadedWithEdges
-                | M::GouraudShadedWithEdges
-        );
+/// Background of the bar: the theme background, faintly showing the
+/// drawing through.
+pub(crate) fn vp_bar_background(theme: &Theme) -> iced::Color {
+    crate::ui::style::chrome::bar(theme).scale_alpha(VP_BAR_ALPHA)
+}
 
-        // A small cube makes hidden/back edges and the shaded-edge variants
-        // immediately distinguishable without depending on the open drawing.
-        let a = Point::new(25.0, 35.0);
-        let b = Point::new(87.0, 35.0);
-        let c = Point::new(87.0, 94.0);
-        let d = Point::new(25.0, 94.0);
-        let off = iced::Vector::new(22.0, -17.0);
-        let e = a + off;
-        let f = b + off;
-        let g = c + off;
-        let h = d + off;
-        let quad = |points: [Point; 4]| {
-            canvas::Path::new(|path| {
-                path.move_to(points[0]);
-                path.line_to(points[1]);
-                path.line_to(points[2]);
-                path.line_to(points[3]);
-                path.close();
-            })
-        };
-        if shaded || self.mode == M::HiddenLine {
-            frame.fill(&quad([a, b, f, e]), face_alt);
-            frame.fill(&quad([b, c, g, f]), face.scale_alpha(0.82));
-            frame.fill(&quad([a, d, c, b]), face);
-        }
-        let stroke_line = |frame: &mut canvas::Frame, from: Point, to: Point, color: Color| {
-            frame.stroke(
-                &canvas::Path::line(from, to),
-                canvas::Stroke::default().with_color(color).with_width(1.2),
-            );
-        };
-        if matches!(self.mode, M::Wireframe2D | M::Wireframe3D) {
-            for (from, to) in [(e, f), (f, g), (g, h), (h, e)] {
-                stroke_line(&mut frame, from, to, faint);
-            }
-        }
-        if with_edges {
-            for (from, to) in [
-                (a, b), (b, c), (c, d), (d, a),
-                (a, e), (b, f), (c, g), (d, h),
-                (e, f), (f, g),
-            ] {
-                stroke_line(&mut frame, from, to, edge);
-            }
-        }
-
-        // Curved sample: faceted tones for Flat, concentric highlight for
-        // Gouraud, and latitude/longitude lines for the wireframe modes.
-        let center = Point::new((bounds.width - 55.0).max(145.0), 59.0);
-        let radius = 32.0;
-        if flat {
-            for i in 0..12 {
-                let a0 = i as f32 * std::f32::consts::TAU / 12.0;
-                let a1 = (i + 1) as f32 * std::f32::consts::TAU / 12.0;
-                let wedge = canvas::Path::new(|path| {
-                    path.move_to(center);
-                    path.line_to(Point::new(center.x + radius * a0.cos(), center.y + radius * a0.sin()));
-                    path.line_to(Point::new(center.x + radius * a1.cos(), center.y + radius * a1.sin()));
-                    path.close();
-                });
-                frame.fill(&wedge, if i % 3 == 0 { face_alt } else { face });
-            }
-        } else if smooth {
-            frame.fill(&canvas::Path::circle(center, radius), face_alt);
-            frame.fill(
-                &canvas::Path::circle(Point::new(center.x - 7.0, center.y - 8.0), radius * 0.72),
-                face,
-            );
-            frame.fill(
-                &canvas::Path::circle(Point::new(center.x - 12.0, center.y - 13.0), radius * 0.34),
-                palette.primary.weak.text.scale_alpha(0.38),
-            );
-        }
-        if with_edges || self.mode == M::HiddenLine {
-            frame.stroke(
-                &canvas::Path::circle(center, radius),
-                canvas::Stroke::default().with_color(edge).with_width(1.2),
-            );
-        }
-        if matches!(self.mode, M::Wireframe2D | M::Wireframe3D) {
-            for scale in [0.38_f32, 0.72] {
-                let y = radius * scale;
-                let half = (radius * radius - y * y).sqrt();
-                stroke_line(
-                    &mut frame,
-                    Point::new(center.x - half, center.y - y),
-                    Point::new(center.x + half, center.y - y),
-                    faint,
-                );
-                stroke_line(
-                    &mut frame,
-                    Point::new(center.x - half, center.y + y),
-                    Point::new(center.x + half, center.y + y),
-                    faint,
-                );
-            }
-            stroke_line(
-                &mut frame,
-                Point::new(center.x, center.y - radius),
-                Point::new(center.x, center.y + radius),
-                faint,
-            );
-        }
-
-        // Bottom samples show the intentional Wireframe 2D/3D distinction:
-        // the legacy planar solid loses only its interior in the 3D style,
-        // while a hatch-like pattern remains visible in both.
-        let solid = quad([
-            Point::new(18.0, 118.0),
-            Point::new(74.0, 112.0),
-            Point::new(69.0, 140.0),
-            Point::new(23.0, 143.0),
-        ]);
-        if self.mode != M::Wireframe3D {
-            frame.fill(&solid, accent.scale_alpha(0.48));
-        }
-        frame.stroke(
-            &solid,
-            canvas::Stroke::default().with_color(edge).with_width(1.0),
-        );
-        let hatch_box = canvas::Path::rectangle(Point::new(105.0, 112.0), iced::Size::new(82.0, 31.0));
-        frame.stroke(
-            &hatch_box,
-            canvas::Stroke::default().with_color(ink).with_width(1.0),
-        );
-        for x in (94..188).step_by(9) {
-            let x = x as f32;
-            stroke_line(
-                &mut frame,
-                Point::new(x.max(105.0), 143.0),
-                Point::new((x + 24.0).min(187.0), 112.0),
-                faint,
-            );
-        }
-
-        vec![frame.into_geometry()]
+/// A bar button's look: idle flat; hovered `hover` with a `hover_border`;
+/// an `active` toggle lit like a ribbon button, its border lighter while
+/// hovered. `danger` tints the hover with the danger colour (close).
+fn vp_button_style(active: bool, hovered: bool, danger: bool, theme: &Theme) -> container::Style {
+    use crate::ui::style::chrome;
+    let (background, border) = match (active, hovered) {
+        (true, false) => (Some(chrome::lit(theme)), chrome::lit_border(theme)),
+        (true, true) => (Some(chrome::lit(theme)), chrome::hover_border(theme)),
+        (false, true) if danger => (
+            Some(chrome::mix(
+                chrome::panel(theme),
+                chrome::danger(theme),
+                VP_DANGER_TINT,
+            )),
+            chrome::hover_border(theme),
+        ),
+        (false, true) => (Some(chrome::hover(theme)), chrome::hover_border(theme)),
+        (false, false) => (None, iced::Color::TRANSPARENT),
+    };
+    container::Style {
+        background: background.map(Background::Color),
+        border: Border {
+            color: border,
+            width: if background.is_some() { VP_BORDER } else { 0.0 },
+            radius: VP_BTN_RADIUS.into(),
+        },
+        ..Default::default()
     }
 }
 
+/// The icon of a bar button in `color`.
+fn vp_icon<'a>(bytes: &'static [u8], color: fn(&Theme) -> iced::Color) -> Element<'a, Message> {
+    crate::ui::icons::tinted(bytes, VP_ICON, color)
+}
+
+/// A 20 px square cell holding `icon`, styled for `active` / `hovered`.
+fn vp_cell<'a>(
+    icon: Element<'a, Message>,
+    active: bool,
+    hovered: bool,
+    danger: bool,
+) -> Element<'a, Message> {
+    container(icon)
+        .center_x(Length::Fixed(VP_BTN))
+        .center_y(Length::Fixed(VP_BTN))
+        .style(move |theme: &Theme| vp_button_style(active, hovered, danger, theme))
+        .into()
+}
+
+/// A bar button drawn by hover state: `idle` normally, `hovered` while the
+/// pointer is over it. Lets a `mouse_area` (which has no status) look like
+/// the buttons.
+fn vp_hover_cell<'a>(bytes: &'static [u8], active: bool, danger: bool) -> Element<'a, Message> {
+    use crate::ui::style::chrome;
+    let idle: fn(&Theme) -> iced::Color = if active { chrome::strong } else { chrome::text };
+    let hover: fn(&Theme) -> iced::Color = if danger {
+        chrome::danger
+    } else if active {
+        chrome::strong
+    } else {
+        chrome::text
+    };
+    iced::widget::hover(
+        vp_cell(vp_icon(bytes, idle), active, false, danger),
+        vp_cell(vp_icon(bytes, hover), active, true, danger),
+    )
+}
+
 pub(super) fn viewport_controls<'a>(
-    render_mode: acadrust::entities::ViewportRenderMode,
+    render_mode: document::entities::ViewportRenderMode,
     show_grid: bool,
     snap_on: bool,
     include_split: bool,
     tile_count: usize,
     render_mode_menu_open: bool,
-    render_mode_preview: Option<acadrust::entities::ViewportRenderMode>,
+    render_mode_preview: Option<document::entities::ViewportRenderMode>,
+    style_name: Option<String>,
+    hover_outline: (bool, u8),
 ) -> Element<'a, Message> {
+    use crate::ui::style::chrome;
     let render_modes: Vec<RenderModeChoice> = crate::modules::view::visual_style::VISUAL_STYLES
         .iter()
         .map(|style| RenderModeChoice(style.mode))
         .collect();
-    let danger_btn = move |bytes: &'static [u8],
-                           msg: Message,
-                           title: String,
-                           command: &'static str| {
-        let button = button(crate::ui::icons::themed_danger(bytes, 15.0))
-            .on_press(msg)
-            .padding([4, 6])
-            .style(move |theme: &Theme, status| iced::widget::button::Style {
-                background: matches!(
-                    status,
-                    iced::widget::button::Status::Hovered
-                        | iced::widget::button::Status::Pressed
-                )
-                .then_some(Background::Color(theme.palette().danger.weak.color)),
-                border: Border {
-                    radius: 3.0.into(),
-                    ..Default::default()
-                },
-                text_color: theme.palette().danger.base.color,
-                ..Default::default()
-            });
-        viewport_tooltip(button, title, command)
-    };
 
-    // Borderless icon button; an `active` toggle gets an accent tint + fill.
-    let icon_btn = move |bytes: &'static [u8],
-                         active: bool,
-                         msg: Message,
-                         title: String,
-                         command: &'static str| {
-        let icon = if active {
-            crate::ui::icons::themed_primary(bytes, 15.0)
-        } else {
-            crate::ui::icons::themed(bytes, 15.0)
-        };
-        let button = button(icon)
+    // A bar button: flat until hovered, an `active` toggle lit; `danger`
+    // (close) turns its icon and hover the danger colour.
+    let bar_btn = move |bytes: &'static [u8],
+                        active: bool,
+                        danger: bool,
+                        msg: Message,
+                        title: String,
+                        command: &'static str| {
+        let button = button(vp_hover_cell(bytes, active, danger))
             .on_press(msg)
-            .padding([4, 6])
-            .style(move |theme: &Theme, status| {
-                let palette = theme.palette();
-                let pair = match (active, status) {
-                    (_, iced::widget::button::Status::Hovered) => {
-                        Some(palette.background.strong)
-                    }
-                    (true, _) => Some(palette.primary.weak),
-                    (false, _) => None,
-                };
-                iced::widget::button::Style {
-                background: pair.map(|p| Background::Color(p.color)),
-                border: Border {
-                    radius: 3.0.into(),
-                    ..Default::default()
-                },
-                text_color: pair
-                    .map(|p| p.text)
-                    .unwrap_or(palette.background.base.text),
-                ..Default::default()
-                }
-            });
+            .padding(0)
+            .style(|_: &Theme, _| button::Style::default());
         viewport_tooltip(button, title, command)
     };
+    let icon_btn =
+        move |bytes: &'static [u8],
+              active: bool,
+              msg: Message,
+              title: String,
+              command: &'static str| { bar_btn(bytes, active, false, msg, title, command) };
+    let danger_btn =
+        move |bytes: &'static [u8], msg: Message, title: String, command: &'static str| {
+            bar_btn(bytes, false, true, msg, title, command)
+        };
 
     // The standard picker cannot show a live sample beside its rows. This
     // flyout keeps the current style unchanged while hovering; a click commits.
+    let arrow = if render_mode_menu_open {
+        crate::ui::icons::dropup_arrow()
+    } else {
+        crate::ui::icons::dropdown_arrow()
+    };
     let picker_head = button(
         row![
-            text(RenderModeChoice(render_mode).to_string()).size(11),
-            crate::ui::icons::themed_arrow_toggle(render_mode_menu_open, 9.0),
+            text(style_name.unwrap_or_else(|| RenderModeChoice(render_mode).to_string()))
+                .size(VP_TEXT)
+                .line_height(iced::Pixels(VP_TEXT_LINE))
+                .wrapping(iced::advanced::text::Wrapping::None),
+            arrow,
         ]
-        .spacing(6)
+        .spacing(VP_PICKER_GAP)
+        .height(Length::Fill)
         .align_y(iced::Center),
     )
-    .on_press(Message::ToggleRenderModeMenu(render_mode))
-    .padding([4, 6])
+    .on_press(Message::Panels(PanelsMsg::ToggleRenderModeMenu(render_mode)))
+    .height(Length::Fixed(VP_PICKER_H))
+    .padding([0.0, VP_PICKER_PAD_X])
     .style(move |theme: &Theme, status| {
-        let palette = theme.palette();
-        let active = render_mode_menu_open
+        let lit = render_mode_menu_open
             || matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: active.then_some(Background::Color(palette.background.strong.color)),
-            text_color: if active {
-                palette.background.strong.text
+            background: lit.then(|| Background::Color(chrome::hover(theme))),
+            text_color: if lit {
+                chrome::strong(theme)
             } else {
-                palette.background.base.text
+                chrome::text(theme)
             },
             border: Border {
-                radius: 3.0.into(),
-                ..Default::default()
+                color: if lit {
+                    chrome::hover_border(theme)
+                } else {
+                    iced::Color::TRANSPARENT
+                },
+                width: if lit { VP_BORDER } else { 0.0 },
+                radius: VP_BTN_RADIUS.into(),
             },
             ..Default::default()
         }
@@ -317,146 +254,99 @@ pub(super) fn viewport_controls<'a>(
     );
 
     let preview_mode = render_mode_preview.unwrap_or(render_mode);
-    let mut choices = column![].spacing(2).width(Length::Fixed(174.0));
+    let mode_names: Vec<String> = render_modes.iter().map(|c| c.to_string()).collect();
+    let dropdown_w = vp_menu_width(mode_names.iter().map(|s| s.as_str()));
+
+    let mut choices = column![].width(Length::Fill);
     for choice in render_modes {
         let highlighted = choice.0 == preview_mode;
         let selected = choice.0 == render_mode;
-        let option = container(text(choice.to_string()).size(11).width(Length::Fill))
-            .padding([6, 8])
+        let checkmark = container(crate::ui::icons::themed_check_cell(selected))
+            .center_x(Length::Fixed(VP_MENU_CHECK_W));
+        let label = text(choice.to_string())
+            .size(VP_TEXT)
+            .line_height(iced::Pixels(VP_TEXT_LINE))
+            .wrapping(iced::advanced::text::Wrapping::None);
+        let row_content = row![checkmark, label]
+            .height(Length::Fill)
+            .align_y(iced::alignment::Vertical::Center);
+        let option = container(row_content)
+            .padding(iced::Padding::ZERO.right(VP_MENU_PAD_R))
             .width(Length::Fill)
-            .style(move |theme: &Theme| {
-                let palette = theme.palette();
-                let active = highlighted;
-                container::Style {
-                    background: active.then_some(Background::Color(
-                        if selected { palette.primary.weak.color } else { palette.background.strong.color },
-                    )),
-                    text_color: if selected {
-                        Some(palette.primary.weak.text)
-                    } else if active {
-                        Some(palette.background.strong.text)
-                    } else {
-                        Some(palette.background.base.text)
-                    },
-                    border: Border {
-                        radius: 3.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
+            .height(Length::Fixed(VP_MENU_ROW_H))
+            .style(move |theme: &Theme| container::Style {
+                background: highlighted.then(|| Background::Color(vp_row_selected(theme))),
+                text_color: Some(if highlighted {
+                    chrome::strong(theme)
+                } else {
+                    chrome::text(theme)
+                }),
+                ..Default::default()
             });
-        choices = choices.push(mouse_area(option)
-            .interaction(iced::mouse::Interaction::Pointer)
-            .on_enter(Message::PreviewRenderMode(choice.0))
-            .on_press(Message::SetRenderMode(choice.0)));
+        choices = choices.push(
+            mouse_area(option)
+                .interaction(iced::mouse::Interaction::Pointer)
+                .on_enter(Message::RenderMenu(RenderMenuMsg::PreviewRenderMode(choice.0)))
+                .on_press(Message::RenderMenu(RenderMenuMsg::SetRenderMode(choice.0))),
+        );
     }
-    let preview = container(
-        column![
-            container(
-                text(RenderModeChoice(preview_mode).to_string())
-                    .size(12)
-                    .wrapping(iced::advanced::text::Wrapping::None),
-            )
-            .width(Length::Fixed(215.0))
-            .height(Length::Fixed(16.0))
-            .align_y(iced::alignment::Vertical::Center),
-            canvas(RenderModePreview { mode: preview_mode })
-                .width(Length::Fixed(215.0))
-                .height(Length::Fixed(154.0)),
-        ]
-        .spacing(6),
-    )
-    .padding(8)
-    .style(|theme: &Theme| {
-        let palette = theme.palette();
-        container::Style {
-            background: Some(Background::Color(palette.background.base.color)),
+    let popup = container(choices)
+        .padding([VP_MENU_PAD_Y + VP_BORDER, VP_BORDER])
+        .width(Length::Fixed(dropdown_w))
+        .style(|theme: &Theme| container::Style {
+            background: Some(Background::Color(chrome::panel(theme))),
             border: Border {
-                color: palette.background.neutral.color,
-                width: 1.0,
-                radius: 3.0.into(),
+                color: chrome::border(theme),
+                width: VP_BORDER,
+                radius: 0.0.into(),
             },
-            text_color: Some(palette.background.base.text),
+            text_color: Some(chrome::text(theme)),
             ..Default::default()
-        }
-    });
-    let popup = container(
-        row![choices, preview]
-            .spacing(6)
-            .align_y(iced::alignment::Vertical::Top),
-    )
-        .padding(6)
-        .style(|theme: &Theme| {
-            let palette = theme.palette();
-            container::Style {
-                background: Some(Background::Color(palette.background.weak.color)),
-                border: Border {
-                    color: palette.background.neutral.color,
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                text_color: Some(palette.background.weak.text),
-                ..Default::default()
-            }
         });
-    let picker: Element<'a, Message> = iced_aw::DropDown::new(
-        picker_head,
-        popup,
-        render_mode_menu_open,
-    )
-    .alignment(iced_aw::drop_down::Alignment::Bottom)
-    .offset(3.0)
-    .on_dismiss(Message::DismissRenderModeMenu)
-    .into();
+    // Leaving the list drops the hover preview: the drawing shows its own
+    // style again while the menu stays open (#3135).
+    let popup = mouse_area(popup).on_exit(Message::RenderMenu(RenderMenuMsg::PreviewRenderMode(render_mode)));
+    let picker: Element<'a, Message> =
+        iced_aw::DropDown::new(picker_head, popup, render_mode_menu_open)
+            .width(Length::Fixed(dropdown_w))
+            .alignment(iced_aw::drop_down::Alignment::Bottom)
+            .offset(VP_MENU_OFFSET)
+            .on_dismiss(Message::RenderMenu(RenderMenuMsg::DismissRenderModeMenu))
+            .into();
 
-    // Thin vertical divider between control groups.
-    let sep = || {
-        container(iced::widget::Space::new().width(1.0).height(16.0)).style(|theme: &Theme| {
-            iced::widget::container::Style {
-                background: Some(Background::Color(
-                    theme.palette().background.neutral.color.scale_alpha(0.7)
-                )),
-                ..Default::default()
-            }
-        })
-    };
-
+    // No separators: the gap alone parts the items.
     let mut bar = row![]
-        .spacing(3)
+        .spacing(VP_GAP)
         .align_y(iced::alignment::Vertical::Center);
     bar = bar
         .push(icon_btn(
             crate::ui::icons::GRID,
             show_grid,
-            Message::ToggleGrid,
+            Message::StatusBar(StatusBarMsg::ToggleGrid),
             crate::t!("Toggle Grid").into_owned(),
             "GRID",
         ))
-        .push(sep())
         .push(icon_btn(
             crate::ui::icons::SNAP,
             snap_on,
-            Message::ToggleGridSnap,
+            Message::StatusBar(StatusBarMsg::ToggleGridSnap),
             crate::t!("Toggle Grid Snap").into_owned(),
             "SNAP",
         ))
-        .push(sep())
         .push(picker);
     if include_split {
         bar = bar
-            .push(sep())
             .push(icon_btn(
                 crate::ui::icons::SPLIT_V,
                 false,
-                Message::SplitModelViewport(false),
+                Message::Space(SpaceMsg::SplitModelViewport(false)),
                 crate::tr!("viewport", "split-vertical"),
                 "VPORTS 2V",
             ))
-            .push(sep())
             .push(icon_btn(
                 crate::ui::icons::SPLIT_H,
                 false,
-                Message::SplitModelViewport(true),
+                Message::Space(SpaceMsg::SplitModelViewport(true)),
                 crate::tr!("viewport", "split-horizontal"),
                 "VPORTS 2H",
             ));
@@ -465,50 +355,81 @@ pub(super) fn viewport_controls<'a>(
         // letting the drag continue onto the target pane to swap them (a button
         // would only fire on release). Placed just left of Close.
         if tile_count > 1 {
-            let drag = mouse_area(
-                container(crate::ui::icons::themed_success(crate::ui::icons::MOVE, 15.0))
-                    .padding([4, 6])
-                    .style(|_: &Theme| iced::widget::container::Style {
-                        border: Border {
-                            radius: 3.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-            )
-            .interaction(iced::mouse::Interaction::Grab)
-            .on_press(Message::PaneMoveStart);
+            let drag = mouse_area(vp_hover_cell(crate::ui::icons::MOVE, false, false))
+                .interaction(iced::mouse::Interaction::Grab)
+                .on_press(Message::Pane(PaneMsg::MoveStart));
             let drag = viewport_tooltip(drag, crate::tr!("viewport", "move"), "VPORTS");
-            bar = bar
-                .push(sep())
-                .push(drag)
-                .push(sep())
-                .push(danger_btn(
-                    crate::ui::icons::CLOSE,
-                    Message::CloseModelViewport,
-                    crate::tr!("viewport", "close"),
-                    "VPORTS SINGLE",
-                ));
+            // Hover outline switch: one small icon, lit while the outline is
+            // on. A click switches it; the wheel over it sets the strength.
+            let (outline_on, outline_opacity) = hover_outline;
+            let outline = mouse_area(vp_hover_cell(VPORTS_HIGHLIGHT_ICON, outline_on, false))
+                .interaction(iced::mouse::Interaction::Pointer)
+                .on_press(Message::Viewport(ViewportMsg::HighlightToggle))
+                .on_enter(Message::Viewport(ViewportMsg::OutlineSwitchHover(true)))
+                .on_exit(Message::Viewport(ViewportMsg::OutlineSwitchHover(false)))
+                .on_scroll(move |delta| {
+                    Message::Viewport(ViewportMsg::HighlightOpacity(outline_opacity_step(outline_opacity, delta)))
+                });
+            let outline = viewport_tooltip(
+                outline,
+                outline_tooltip(outline_on, outline_opacity),
+                "VPHIGHLIGHT",
+            );
+            bar = bar.push(outline).push(drag).push(danger_btn(
+                crate::ui::icons::CLOSE,
+                Message::Space(SpaceMsg::CloseModelViewport),
+                crate::tr!("viewport", "close"),
+                "VPORTS SINGLE",
+            ));
         }
     }
 
     container(bar)
-        .padding(2)
-        .style(|theme: &Theme| {
-            let palette = theme.palette();
-            iced::widget::container::Style {
-            background: Some(Background::Color(
-                palette.background.weak.color.scale_alpha(0.92)
-            )),
+        .height(Length::Fixed(VP_BAR_H))
+        .padding([VP_BORDER, VP_BORDER + VP_PAD_X])
+        .align_y(iced::alignment::Vertical::Center)
+        .style(|theme: &Theme| container::Style {
+            background: Some(Background::Color(vp_bar_background(theme))),
             border: Border {
-                color: palette.background.neutral.color,
-                width: 1.0,
-                radius: 4.0.into(),
+                color: chrome::strip_divider(theme),
+                width: VP_BORDER,
+                radius: VP_BAR_RADIUS.into(),
             },
             ..Default::default()
-            }
         })
         .into()
+}
+
+const VPORTS_HIGHLIGHT_ICON: &[u8] = include_bytes!("../../../assets/icons/vports_highlight.svg");
+
+/// Tooltip of the hover-outline switch: its state and how to change it.
+fn outline_tooltip(on: bool, opacity: u8) -> String {
+    let state = if on {
+        format!("{} {opacity}%", crate::t!("on,"))
+    } else {
+        crate::t!("off").into_owned()
+    };
+    format!(
+        "{} {state}\n{}",
+        crate::t!("Hover outline:"),
+        crate::t!("Click: on/off. Mouse wheel: intensity.")
+    )
+}
+
+/// One wheel notch over the hover-outline switch: 5 % up or down.
+fn outline_opacity_step(opacity: u8, delta: iced::mouse::ScrollDelta) -> u8 {
+    let y = match delta {
+        iced::mouse::ScrollDelta::Lines { y, .. } => y,
+        iced::mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
+    };
+    let step = if y > 0.0 {
+        5
+    } else if y < 0.0 {
+        -5
+    } else {
+        0
+    };
+    (i32::from(opacity) + step).clamp(5, 100) as u8
 }
 
 // ── Dynamic-input field formatting ─────────────────────────────────────────
@@ -534,8 +455,8 @@ pub(super) fn dyn_component_value(
     // delta is offset-invariant, so only the axis rotation matters (identity
     // xf reproduces the world-frame deltas).
     let d = xf.vec_to_ucs(w - b);
-    let dx = d.x as f64;
-    let dy = d.y as f64;
+    let dx = d.x;
+    let dy = d.y;
     // When a base point exists (DYN-on after the first pick) the cartesian
     // fields show relative deltas — matching the typed-value convention
     // in `dyn_resolve_point` so the live preview and the committed
@@ -546,27 +467,131 @@ pub(super) fn dyn_component_value(
     // the user separates the values with `,` the entry is a cartesian
     // coordinate pair, so the fields read as signed X/Y deltas to match the
     // committed point (#269).
-    let wh = matches!(f.role, crate::command::DynRole::Width | crate::command::DynRole::Height)
-        && relative
+    let wh = matches!(
+        f.role,
+        crate::command::DynRole::Width | crate::command::DynRole::Height
+    ) && relative
         && !comma_cartesian;
     match f.component {
-        DynComponent::X if relative => format!("{:.4}", if wh { dx.abs() } else { dx }),
-        DynComponent::Y if relative => format!("{:.4}", if wh { dy.abs() } else { dy }),
-        DynComponent::Z if relative => "0.0000".to_string(),
-        DynComponent::X => format!("{:.4}", p.x),
-        DynComponent::Y => format!("{:.4}", p.y),
-        DynComponent::Z => format!("{:.4}", p.z),
-        // Scaled by the role so a diameter box reads twice the radius.
-        DynComponent::Distance => {
-            format!("{:.4}", (dx * dx + dy * dy).sqrt() * f.role.value_scale() as f64)
+        DynComponent::X if relative => {
+            crate::entities::common::format_length(if wh { dx.abs() } else { dx })
         }
+        DynComponent::Y if relative => {
+            crate::entities::common::format_length(if wh { dy.abs() } else { dy })
+        }
+        DynComponent::Z if relative => crate::entities::common::format_length(0.0),
+        DynComponent::X => crate::entities::common::format_length(p.x),
+        DynComponent::Y => crate::entities::common::format_length(p.y),
+        DynComponent::Z => crate::entities::common::format_length(p.z),
+        // Scaled by the role so a diameter box reads twice the radius.
+        DynComponent::Distance => crate::entities::common::format_length(
+            (dx * dx + dy * dy).sqrt() * f.role.value_scale() as f64,
+        ),
         // Shared rule: unsigned magnitude of the short angle, so CW (below the
         // reference axis) reads positive (e.g. 30°, not -30°/330°). The
         // committed value stays signed (see dyn_resolve_point).
-        DynComponent::Angle => {
-            format!("{:.1}", crate::command::dyn_display_angle_deg(dy.atan2(dx) as f32))
-        }
+        DynComponent::Angle => crate::entities::common::format_angle(
+            (crate::command::dyn_display_angle_deg(dy.atan2(dx) as f32) as f64).to_radians(),
+        ),
         // Typed-only scalar — no geometric value to track when empty.
         DynComponent::Scalar => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_outline_switch_wheel_steps_the_strength_within_range() {
+        use iced::mouse::ScrollDelta;
+        let up = ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        let down = ScrollDelta::Lines { x: 0.0, y: -1.0 };
+        assert_eq!(outline_opacity_step(50, up), 55);
+        assert_eq!(outline_opacity_step(50, down), 45);
+        assert_eq!(outline_opacity_step(100, up), 100);
+        assert_eq!(
+            outline_opacity_step(5, down),
+            5,
+            "never wheeled out of sight"
+        );
+        assert!(outline_tooltip(true, 50).contains("50%"));
+    }
+
+    #[test]
+    fn the_bar_measurements_are_whole_pixels() {
+        for v in [
+            VP_BAR_H,
+            VP_PAD_X,
+            VP_GAP,
+            VP_BTN,
+            VP_ICON,
+            VP_PICKER_H,
+            VP_TEXT,
+            VP_TEXT_LINE,
+            VP_MENU_ROW_H,
+            VP_MENU_CHECK_W,
+            VP_MENU_PAD_R,
+            VP_INSET,
+        ] {
+            assert_eq!(v.fract(), 0.0, "{v}");
+        }
+    }
+
+    use crate::ui::style::common::wcag_contrast;
+
+    #[test]
+    fn visual_style_dropdown_contrast_across_all_themes() {
+        use crate::ui::style::chrome;
+        for theme in iced::Theme::ALL {
+            // The flyout sits on the panel; the highlighted row on the
+            // accent mix, in the strong text colour.
+            let panel = chrome::panel(theme);
+            let text_contrast = wcag_contrast(chrome::text(theme), panel);
+            assert!(
+                text_contrast >= 4.5,
+                "Theme {:?} row text contrast {:.2} on the panel is too low",
+                theme,
+                text_contrast
+            );
+            let row = vp_row_selected(theme);
+            let selected_contrast = wcag_contrast(chrome::strong(theme), row);
+            assert!(
+                selected_contrast >= 3.0,
+                "Theme {:?} highlighted row text contrast {:.2} is too low",
+                theme,
+                selected_contrast
+            );
+        }
+    }
+
+    #[test]
+    fn visual_style_dropdown_width_accommodates_all_items() {
+        let max_label_len = crate::modules::view::visual_style::VISUAL_STYLES
+            .iter()
+            .map(|c| c.label.chars().count())
+            .max()
+            .unwrap_or(0);
+        let dropdown_w = vp_menu_width(
+            crate::modules::view::visual_style::VISUAL_STYLES
+                .iter()
+                .map(|c| c.label),
+        );
+
+        // Longest default label is "Gouraud Shaded + Edges" (22 chars)
+        assert_eq!(max_label_len, 22);
+        // The width fits the 22-char label (as estimated at 11 px) plus the
+        // check column, the right padding and the frame.
+        let text_w = max_label_len as f32 * VP_TEXT * 0.68;
+        assert!(dropdown_w >= text_w + VP_MENU_CHECK_W + VP_MENU_PAD_R);
+
+        // CJK labels count wide characters double
+        let cjk_labels = ["二维线框", "着色+边"];
+        let cjk_w = vp_menu_width(cjk_labels.iter().copied());
+        assert_eq!(cjk_w, VP_MENU_MIN_W);
+
+        for style in crate::modules::view::visual_style::VISUAL_STYLES {
+            assert!(!style.label.contains('\n'), "Label should be a single line");
+        }
     }
 }

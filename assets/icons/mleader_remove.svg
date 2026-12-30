@@ -1,9 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <line x1="4" y1="18" x2="12" y2="10" stroke="#4cc9f0" stroke-width="1.4"/>
-  <polygon points="4,18 6,16 4,14 3,17" fill="#4cc9f0"/>
-  <line x1="12" y1="10" x2="20" y2="10" stroke="#4cc9f0" stroke-width="1.4"/>
-  <rect x="14" y="7" width="7" height="5" fill="none" stroke="#e0e0e0" stroke-width="1.0"/>
-  <line x1="8" y1="18" x2="12" y2="14" stroke="#e0e0e0" stroke-width="1.2" stroke-dasharray="2,1"/>
-  <polygon points="8,18 10,16 8,14 7,17" fill="#e0e0e0"/>
-  <line x1="19" y1="16" x2="23" y2="16" stroke="#4cc9f0" stroke-width="1.6"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><defs><mask id="m1" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16"><path d="M0 0H16V16H0Z" fill="#fff"/><path d="M9 10H15V15H9Z" fill="#000"/></mask></defs><g mask="url(#m1)"><path d="M2.5 10.5L6.5 6.5L8.5 6.5" fill="none" stroke="#f0c040"/><path d="M1 12L4.18 10.94L2.06 8.82Z" fill="#f0c040"/><path d="M9.5 4.5L13.5 4.5" fill="none" stroke="#ffffff"/><path d="M9.5 6.5L12.5 6.5" fill="none" stroke="#ffffff"/></g><path d="M10 12.5L15 12.5" fill="none" stroke="#e05050"/></svg>

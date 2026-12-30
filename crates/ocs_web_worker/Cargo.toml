@@ -2,16 +2,27 @@
 name = "ocs_web_worker"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 publish = false
+
+[lints]
+workspace = true
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-acadrust = { package = "acadifc", git = "https://github.com/OpenAEC-Foundation/acadifc.git", rev = "c65d396", features = ["serde"] }
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "65e206f6865d644edc8f5ab3cb774af8a62728b7", features = ["serde", "toolsets"] }
 bincode = "1.3"
+serde = { version = "1", features = ["derive"] }
 console_error_panic_hook = "0.1"
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 js-sys = "0.3"
-sha2 = "0.10"
+# Shared save serialization + worker wire format (one implementation for both
+# this worker and the app's inline fallback).
+ocs_save = { path = "../ocs_save" }
+sha2 = "0.11"
 wasm-bindgen = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ocs_ifc = { path = "../ocs_ifc" }

@@ -1,11 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <line x1="3" y1="18" x2="21" y2="18" stroke="#4cc9f0" stroke-width="1.4"/>
-  <line x1="3" y1="13" x2="21" y2="13" stroke="#4cc9f0" stroke-width="1.4"/>
-  <line x1="3" y1="8" x2="21" y2="8" stroke="#4cc9f0" stroke-width="1.4"/>
-  <line x1="3" y1="5" x2="3" y2="21" stroke="#e0e0e0" stroke-width="1.0"/>
-  <line x1="21" y1="5" x2="21" y2="21" stroke="#e0e0e0" stroke-width="1.0"/>
-  <line x1="12" y1="8" x2="12" y2="18" stroke="#e0e0e0" stroke-width="0.8" stroke-dasharray="2,1"/>
-  <polygon points="11,8 13,8 12,5" fill="#e0e0e0"/>
-  <polygon points="11,13 13,13 12,10" fill="#e0e0e0"/>
-  <polygon points="11,18 13,18 12,21" fill="#e0e0e0"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><path d="M5.5 2.5L14.5 2.5" fill="none" stroke="#f0c040"/><path d="M5.5 7.5L14.5 7.5" fill="none" stroke="#f0c040"/><path d="M5.5 12.5L14.5 12.5" fill="none" stroke="#f0c040"/><path d="M2.5 3L1 6L4 6Z" fill="#4a9eff"/><path d="M2.5 7L1 4L4 4Z" fill="#4a9eff"/><path d="M2.5 8L1 11L4 11Z" fill="#4a9eff"/><path d="M2.5 12L1 9L4 9Z" fill="#4a9eff"/></svg>

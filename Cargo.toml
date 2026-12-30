@@ -1,91 +1,292 @@
 [package]
 name = "OpenCADStudio"
-version = "0.9.4"
+version = "2026.53.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 build = "build.rs"
+default-run = "OpenCADStudio"
+autotests = false
+
+[features]
+# Opt-in release audit helpers; has no effect in the application executable.
+performance-audit = ["ocs_render/performance-audit"]
+
+[lints]
+workspace = true
 
 [workspace]
 members = [
+    "android",
+    "crates/rfd_android",
+    "crates/ocs_files",
+    "crates/ocs_text",
+    "crates/ocs_base",
+    "crates/ocs_model",
+    "crates/ocs_io",
+    "crates/ocs_ifc",
+    "crates/ocs_render",
+    "crates/ocs_session",
+    "crates/ocs_commands",
+    "crates/ocs_mcp",
+    "crates/ocs_ui",
+    "crates/ocs_prefs",
+    "crates/ocs_solid",
     "crates/ocs_plugin_api",
+    "crates/ocs_save",
     "crates/ocs_web_worker",
     "crates/dwg-thumbnailer",
     "crates/dwg-thumbnailer-win",
+    "crates/step-export",
+    "crates/ocs_geom",
+    "crates/ocs_constraints",
+    "crates/ocs_expr",
+    "crates/ocs_survey",
+    "crates/ocs_tin",
+    "crates/ocs_corridor",
+    "crates/ocs_cloud_align",
 ]
+
+# Clippy warns at an `unsafe` block that has no `// SAFETY:` comment, the
+# rule that the health report counts as "unsafe without a SAFETY comment".
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
-[features]
-default = ["solid3d"]
-solid3d = ["dep:truck-meshalgo", "dep:truck-shapeops", "dep:lzma-sys"]
-
 [dependencies]
+ocs_base = { path = "crates/ocs_base" }
+ocs_model = { path = "crates/ocs_model" }
+ocs_io = { path = "crates/ocs_io" }
+ocs_render = { path = "crates/ocs_render" }
+ocs_session = { path = "crates/ocs_session" }
+ocs_commands = { path = "crates/ocs_commands" }
+ocs_ui = { path = "crates/ocs_ui" }
+ocs_prefs = { path = "crates/ocs_prefs" }
+ocs_survey = { path = "crates/ocs_survey" }
 serde_json = "1"
+# Offline validation of the same contracts published to automation clients.
+jsonschema = { version = "0.63", default-features = false }
 serde = { version = "1", features = ["derive"] }
+calamine = "0.40.0"
+base64 = "0.23"
 semver = "1"
-lzma-sys = { version = "0.1", features = ["static"], optional = true }
+url = "2"
 iced = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39", features = ["image", "svg", "advanced", "canvas", "smol", "markdown"] }
+iced_runtime = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
 iced_core = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
-iced_aw = { git = "https://github.com/HakanSeven12/iced_aw.git", branch = "agent/fix-iced-fonts", features = ["menu", "context_menu", "color_picker", "drop_down"] }
+iced_aw = { git = "https://github.com/HakanSeven12/iced_aw.git", rev = "cf24e6498265ed6a5f91a8c5b0c92734c0c4c925", features = ["menu", "context_menu", "drop_down", "number_input"] }
 bytemuck = { version = "1.25", features = ["derive"] }
-glam = { version = "0.33", features = ["bytemuck"] }
-truck-modeling = "0.6"
-truck-meshalgo = { version = "0.4", default-features = false, features = ["tessellation"], optional = true }
-truck-polymesh = "0.6"
-rfd = "0.17"
-clap = { version = "4", features = ["derive"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+clap = { version = "4", features = ["derive", "string"] }
 env_logger = "0.11"
-# The CAD stack is reached through acadifc, which re-exports the codec and
-# the geometry kernel. Aliased to `acadrust` so existing `use acadrust::…`
-# paths keep resolving.
-acadrust = { package = "acadifc", git = "https://github.com/OpenAEC-Foundation/acadifc.git", rev = "fe98e42", features = ["serde", "offset"] }
+log = "0.4"
+svgtypes = "0.16"
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "65e206f6865d644edc8f5ab3cb774af8a62728b7", features = ["serde", "mline-pilot", "toolsets"] }
+# 2D curve algebra, the B-rep model and the constraint solver (from
+# opencadkernel); the operations on solids are Solidcore's.
+ocs_geom = { path = "crates/ocs_geom" }
+ocs_constraints = { path = "crates/ocs_constraints" }
+solidcore = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-ops = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-convert = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-tess = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-step = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+ocs_solid = { path = "crates/ocs_solid" }
+# Solidcore's record model (B-rep, STEP exchange structure); the STEP writer
+# is vendored with OCS changes (Apache-2.0; see crates/step-export/VENDORED.md).
+solidcore-record = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+step-export = { path = "crates/step-export" }
+graph = { package = "opencadgraph", git = "https://github.com/HakanSeven12/opencadgraph.git", rev = "5e4dc20c50d1280bed312598fb757ecf71513b54" }
 dwg-thumbnailer = { path = "crates/dwg-thumbnailer" }
+# Shared SAVE serialization dispatch + web-worker wire format: one
+# implementation for the inline (fallback/native) path and the worker path.
+ocs_save = { path = "crates/ocs_save" }
 flate2 = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
-# Rasterises assets/logo.svg into the window icon at startup, so the taskbar
-# icon comes from the same file every other build target does. Already in the
-# tree behind iced's svg feature; named here only to use it directly.
-resvg = { version = "0.45", default-features = false }
+# Raster decode set: png/jpeg/bmp/tiff plus webp/gif (both pure-Rust in
+# image 0.25, so the wasm target stays C-free). Every format named here must
+# also appear in the IMAGE picker filter (io::pick_image_file) and the web
+# drop filter (io::web_drop::is_image_name).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
+tiff = "0.11"
+hayro = "0.9.0"
+kurbo = "0.13"
+# Pure-Rust CRS resolution and projection for document GEODATA. The embedded
+# EPSG data runs on native and wasm; the WKT parser is native-only (below).
+proj4rs = { version = "0.3", default-features = false, features = ["crs-definitions", "wasm-strict"] }
+proj4rs-geodesic = "0.2"
+crs-definitions = "0.6"
+# DWF/DWFx packages, their XPS pages and DWF/DGN underlay rasters.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+encoding_rs = "0.8"
+tiny-skia = "0.11"
+# PDF writer shared by desktop export and the web export/preview/print path.
+printpdf = { version = "0.12", default-features = false, features = ["images"] }
+# Direct access to the page dictionaries and classic-xref serializer used for
+# opt-in, full-precision GeoPDF metadata (same version printpdf already uses).
+lopdf = { version = "0.47.0", default-features = false }
+# TrueType subsetting for searchable PDF text: allsorts-azul, the allsorts
+# build printpdf itself uses, so no new binary enters the lockfile. Same
+# feature set as printpdf's own use (pure-Rust flate backend) — the defaults
+# would drag in the libz-sys C dependency. Pure Rust, so the web build embeds
+# the same subsets.
+allsorts = { package = "allsorts-azul", version = "0.17.4", default-features = false, features = ["flate2_rust"] }
+# Rasterises SVG assets and off-screen captures via tiny-skia, including embedded
+# raster images (`gif`, `image-webp`, `zune-jpeg`, and PNG via `tiny-skia`).
+resvg = { version = "0.45", default-features = false, features = ["raster-images", "text"] }
 i18n-embed = { version = "0.16", features = ["fluent-system"] }
-i18n-embed-fl = "0.10"
 rust-embed = "8"
 inventory = "0.3"
-truck-shapeops = { version = "0.4", optional = true }
 rustc-hash = "2"
-sha2 = "0.10"
+sha2 = "0.11"
+# Encrypted PDF owner-password checks (already in the tree through other crates).
+md-5 = "0.11"
+aes = "0.9"
 fontdb = "0.23"
 ttf-parser = "0.25"
-cosmic-text = "0.15"
+# TrueType interpreter for hint-reliant ("tricky") fonts such as DFKai-SB and
+# MingLiU, whose raw outlines are missing strokes. Already in the tree (hayro).
+skrifa = "0.50"
+cosmic-text = "0.19"
+unicode-bidi = "0.3"
 lyon_tessellation = "1.0.20"
+pollster = "1"
+lru = { version = "0.19", default-features = false }
+parry2d-f64 = "0.31"
+parry3d-f64 = "0.31"
 
 [dev-dependencies]
-naga = { version = "27", features = ["wgsl-in"] }
+# The tests run with their settings and language isolated from the machine.
+ocs_base = { path = "crates/ocs_base", features = ["test-isolation"] }
+ocs_model = { path = "crates/ocs_model", features = ["test-hooks"] }
+ocs_io = { path = "crates/ocs_io", features = ["test-hooks"] }
+ocs_render = { path = "crates/ocs_render", features = ["test-hooks"] }
+ocs_commands = { path = "crates/ocs_commands", features = ["test-hooks"] }
+ocs_ui = { path = "crates/ocs_ui", features = ["test-hooks"] }
+ocs_prefs = { path = "crates/ocs_prefs", features = ["test-hooks"] }
+fluent-syntax = "0.12"
+iced_test = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
+naga = { version = "29", features = ["wgsl-in"] }
+pretty_assertions = "1.4"
+rstest = "0.29"
+serial_test = "4.0"
+tempfile = "3.27"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_Foundation"] }
+libloading = "0.9"
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Printing", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Globalization", "Win32_Security_Authentication_Identity", "Win32_UI_Controls_Dialogs"] }
+
+[target.'cfg(unix)'.dependencies]
+# The local zone offset (`localtime_r`) for field dates and the date field;
+# already in the tree for the plugin runtime.
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "wayland"] }
+# The X11 CLIPBOARD selection, for the SVG a copy puts there (#2018).
+x11rb = "0.14"
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "settings", "wayland"] }
+
+# For `src/bin/ocs_launcher.rs` only (the .app's real CFBundleExecutable,
+# see that file for why) — already in the tree transitively via winit, pinned
+# here to the same versions Cargo already resolves for it.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+# The `NSEvent`/`block2` features are for the trackpad pinch monitor in
+# `src/input/trackpad.rs` — see that file for why the gesture is read there.
+# `NSScreen` (with `NSEvent`) reads the pointer on the screen while a pallet's
+# window is dragged; `NSView`/`NSWindow`/`NSButton`/`NSControl` hide that
+# window's traffic lights (`src/app/tool_windows.rs`). `NSPasteboard` counts
+# the changes of the clipboard (`src/app/system_clipboard.rs`).
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSFont", "NSResponder", "NSRunningApplication", "NSEvent", "NSPasteboard", "block2", "NSScreen", "NSView", "NSWindow", "NSButton", "NSControl"] }
+block2 = "0.5"
+objc2-foundation = { version = "0.2", features = ["NSArray", "NSURL", "NSString", "NSObject", "NSNotification", "NSThread", "NSEnumerator"] }
 
 [patch.crates-io]
-iced_core = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
-iced_widget = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
+iced_core = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+
+# The pinned iced revision plus upstream 478c363df: a mesh clipped out of its
+# layer did not advance the index offset, so every later mesh in that layer
+# was drawn with the wrong indices (stale glyph outlines left across the top
+# of the window by rotated canvas text, #3063), and upstream b54f2c59: the
+# event loop no longer spins on a stale redraw deadline (#3418); upstream
+# bc9182e6/be79a169 (fix-strict-gles): no arrays in the triangle gradient
+# shader, which strict GLES drivers and WebGL on Mali rejected (#2608, #3587).
+# Fork-only (#3549): only the windows that got input repaint at once, the
+# others once the input pauses, so a second window no longer takes the main
+# window's WM_PAINTs on Windows. Fork-only (#2626): a generic present error
+# (a Vulkan driver refusing the next image after Alt-Tab) recreates the
+# surface instead of retrying it forever, which froze the window.
+# Fork-only (#4492): each window keeps its own triangle MSAA targets, so a
+# dialog window's canvas no longer shows in the main window on OpenGL.
+# Fork-only (#4586): a tooltip that snapping into the window would push
+# over its own button opens on the other side, or below, instead.
+# Fork-only (#4843): a text input that cannot be edited (no `on_input`) is no
+# stop for a focus step, so Tab in a dialog passes over it.
+# Fork-only (#4843): buttons, check boxes, radio buttons and togglers take
+# the keyboard focus, work with Space (a button with Enter too) and draw a
+# ring while they have it. `Button::focusable(false)` takes a list row out.
+# Fork-only: on D3D12 the device asks for up to 65,536 non-sampler bindings
+# (was 2048), the size of its one shader-visible descriptor heap, so a sheet
+# with many image viewports no longer runs out and panics.
+# Fork-only: Wayland drag and drop (file drops, `window::start_drag`,
+# xdg-toplevel-drag-v1) and `window::set_parent`.
+# Fork-only (#5946): the gradient shaders unpack their 16-bit floats with plain
+# integer math; OpenGL on older GeForce cards (nvc0) failed to compile
+# `unpackHalf2x16`, and older OpenGL versions do not have it.
+# Drop the upstream picks when iced is bumped past them.
+[patch."https://github.com/iced-rs/iced.git"]
+iced = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_core = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_debug = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_futures = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_graphics = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_program = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_renderer = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_runtime = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_selector = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_test = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_tiny_skia = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_wgpu = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+iced_winit = { git = "https://github.com/HakanSeven12/iced.git", rev = "e307adfb5d29cee660d9af3535a939a72dfe612e" }
+
+# iced's winit plus two fork-only changes: on Android a mouse reports as a
+# mouse (hover, every button, the wheel) instead of as a finger (#4331); on
+# Wayland drag and drop and xdg-toplevel-drag-v1. The iced fork names the
+# same revision, so both resolve to one winit.
+[patch."https://github.com/iced-rs/winit.git"]
+winit = { git = "https://github.com/HakanSeven12/winit.git", rev = "1f77a4b7e54d870417b386a1cad51bef56535c75" }
+
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
+getrandom = "0.4"
+ocs_mcp = { path = "crates/ocs_mcp" }
 ocs_plugin_api = { path = "crates/ocs_plugin_api", features = ["host"] }
+bincode = "1.3"
+meshopt = "0.7"
 i18n-embed = { version = "0.16", features = ["desktop-requester"] }
 rayon = "1"
+# The GUI executor with its own stack size (`bootstrap.rs`); iced already uses it.
+smol = "2.0.2"
 open = "5"
-printpdf = { version = "0.9.1", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "win-system-proxy"] }
+# Text inside SVG images (plugin charts: `DialogControl::Svg`). iced's `svg`
+# feature leaves usvg without text shaping, so every <text> was dropped. Named
+# here only to switch the renderer's `svg-text` feature on (wgpu and tiny-skia).
+iced_renderer = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39", features = ["svg-text"] }
+# WKT to PROJ for GEODATA without an EPSG authority. Native-only: on wasm the
+# crate always exports its own `main`, which breaks linking the web app.
+proj4wkt = { version = "0.2", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ocs_plugin_api = { path = "crates/ocs_plugin_api" }
 i18n-embed = { version = "0.16", features = ["web-sys-requester"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
 console_error_panic_hook = "0.1"
-log = "0.4"
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
@@ -102,28 +303,640 @@ web-sys = { version = "=0.3.85", features = [
     "File",
     "FileSystemDirectoryHandle",
     "FileSystemFileHandle",
+    # FileSystemFileHandle derefs to FileSystemHandle for the `name()`
+    # getter the in-place save (io::fs_access) reads off a picked handle.
+    "FileSystemHandle",
     "FileSystemGetDirectoryOptions",
     "FileSystemGetFileOptions",
     "FileSystemWritableFileStream",
     "WritableStream",
     "Url",
     "Response",
+    # The wasm remote-raster fetch (image_model::fetch_remote_web) builds a
+    # `Request` with an `AbortController` signal for its deadline; the fetch
+    # rejection is classified via `DomException` (AbortError = timeout) and
+    # the body size is pre-checked against the Content-Length `Headers`.
+    "Request",
+    "RequestInit",
+    "AbortController",
+    "AbortSignal",
+    "DomException",
+    "Headers",
     "Worker",
     "WorkerOptions",
     "WorkerType",
     "MessageEvent",
     "ErrorEvent",
     "Clipboard",
+    # The web image paste reads `navigator.clipboard.read()` items
+    # (sys::read_clipboard_image): their `types()`/`getType()` surface lives
+    # on ClipboardItem.
+    "ClipboardItem",
     "KeyboardEvent",
     "KeyboardEventInit",
     "EventInit",
     "EventTarget",
     "BeforeUnloadEvent",
+    # COLORSCHEME SYSTEM resolves prefers-color-scheme through a media
+    # query listener read at boot and on every re-run.
+    "MediaQueryList",
     "console",
     "Node",
     "HtmlElement",
+    "HtmlCanvasElement",
+    "CanvasRenderingContext2d",
+    "ImageData",
+    "DragEvent",
+    "DataTransfer",
+    "FileList",
+    "Event",
+    "ReadableStreamDefaultReader",
+    "ReadableStream",
+    # The ?file= boot deep link reads location.search and compares the link's
+    # origin against the page's (io::web_link).
+    "Location",
 ] }
 iced = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39", features = ["webgl", "fira-sans"] }
 
+# Skip debug metadata in routine builds to reduce compiler and linker work.
+# Restore the previous level with CARGO_PROFILE_DEV_DEBUG=1 or
+# CARGO_PROFILE_TEST_DEBUG=1 when needed.
+[profile.dev]
+debug = 0
+# A wildcard package override would also override build-time dependencies.
+opt-level = 2
+
+# Build-time dependencies do not need the runtime optimization level.
+[profile.dev.build-override]
+opt-level = 0
+
+# Keep this list in sync with the root package and workspace members.
+# The geometry, constraint and solid crates stay at the dev level: their
+# solvers and booleans are what the tests spend their time in.
+[profile.dev.package]
+OpenCADStudio = { opt-level = 0 }
+ocs_files = { opt-level = 0 }
+ocs_text = { opt-level = 0 }
+ocs_base = { opt-level = 0 }
+ocs_model = { opt-level = 0 }
+ocs_io = { opt-level = 0 }
+ocs_render = { opt-level = 0 }
+ocs_session = { opt-level = 0 }
+ocs_commands = { opt-level = 0 }
+ocs_ui = { opt-level = 0 }
+ocs_prefs = { opt-level = 0 }
+ocs_plugin_api = { opt-level = 0 }
+ocs_save = { opt-level = 0 }
+ocs_web_worker = { opt-level = 0 }
+dwg-thumbnailer = { opt-level = 0 }
+dwg-thumbnailer-win = { opt-level = 0 }
+ocs_expr = { opt-level = 0 }
+
+# Keep translation-resource and manifest parsing fast during macro expansion.
+i18n-embed = { opt-level = 2 }
+fluent-bundle = { opt-level = 2 }
+fluent-syntax = { opt-level = 2 }
+find-crate = { opt-level = 2 }
+"toml:0.5.11" = { opt-level = 2 }
+
+# meshopt's C++ build maps DEBUG=false to NDEBUG. Keep its C assertions.
+[profile.dev.package.meshopt]
+debug = 1
+
+[profile.test]
+debug = 0
+
 [profile.release]
 strip = true
+
+[[bench]]
+name = "performance_benchmarks"
+harness = false
+
+[[bench]]
+name = "ribbon_layout_benchmark"
+harness = false
+
+[[bench]]
+name = "command_benchmarks"
+harness = false
+
+[[bench]]
+name = "grip_drag_otrack_candidates"
+harness = false
+
+[[bench]]
+name = "grid_segments_rebuild"
+harness = false
+
+[[bench]]
+name = "parametric_preview_solve"
+harness = false
+
+[[bench]]
+name = "step_assembly_cdsr_lookup"
+harness = false
+
+[[bench]]
+name = "xref_nested_document_cache"
+harness = false
+
+[[bench]]
+name = "parametric_constraint_refresh"
+harness = false
+
+[[bench]]
+name = "step_tokenizer"
+harness = false
+
+[[bench]]
+name = "model_import"
+harness = false
+
+[[bench]]
+name = "properties_selection_aggregation"
+harness = false
+
+[[bench]]
+name = "native_constraint_graph_sync"
+harness = false
+
+[[bench]]
+name = "overlay_interaction_candidates"
+harness = false
+
+[[bench]]
+name = "snap_intersection_sweep"
+harness = false
+
+[[bench]]
+name = "selection_overlay_frame"
+harness = false
+
+[[bench]]
+name = "model_space_handle_lookup"
+harness = false
+
+[[bench]]
+name = "dimension_association_refresh"
+harness = false
+
+[[bench]]
+name = "parametric_presolve_fixpoint"
+harness = false
+
+[[bench]]
+name = "transform_entities_dedup"
+harness = false
+
+[[bench]]
+name = "tds_material_groups"
+harness = false
+
+[[bench]]
+name = "associative_refresh_dedup"
+harness = false
+
+[[bench]]
+name = "centerline_refresh_scan"
+harness = false
+
+[[bench]]
+name = "navigation_selection_bounds"
+harness = false
+
+[[bench]]
+name = "paper_viewport_hidden_handles"
+harness = false
+
+[[bench]]
+name = "i18n_label_render"
+harness = false
+
+[[bench]]
+name = "dependency_index_rebuild"
+harness = false
+
+[[bench]]
+name = "parametric_display_staging"
+harness = false
+
+[[bench]]
+name = "mesh_export"
+harness = false
+
+[[bench]]
+name = "hatch_pattern_segments"
+harness = false
+
+[[bench]]
+name = "scene_pick_micro"
+harness = false
+
+[[bench]]
+name = "drawing_open_memory"
+harness = false
+
+[[bench]]
+name = "text_shaping_geometry"
+harness = false
+
+[[bench]]
+name = "text_shaping_memory"
+harness = false
+
+[[bench]]
+name = "dynamic_block_grip_preview"
+harness = false
+
+[[bench]]
+name = "dynamic_block_visibility_switch"
+harness = false
+
+[[bench]]
+name = "block_incremental_perf"
+harness = false
+
+[[bench]]
+name = "layer_refresh_idle"
+harness = false
+
+[[bench]]
+name = "wires_build_visible"
+harness = false
+
+[[bench]]
+name = "wires_rebuild_stages"
+harness = false
+
+[[bench]]
+name = "large_overlay_interaction"
+harness = false
+
+[[bench]]
+name = "stub_materialize"
+harness = false
+
+[[bench]]
+name = "blk_cache_wires_build"
+harness = false
+
+[[bench]]
+name = "cache_memory_budget"
+harness = false
+
+[[bench]]
+name = "wire_model_memory"
+harness = false
+
+[[bench]]
+name = "wire_view_culling"
+harness = false
+
+[[bench]]
+name = "save_batch_memory"
+harness = false
+
+[[bench]]
+name = "polygon_overlay_and_clip"
+harness = false
+
+[[bench]]
+name = "spatial_index_and_hit_test"
+harness = false
+
+[[bench]]
+name = "selection_fingerprint"
+harness = false
+
+[[bench]]
+name = "hover_contribution"
+harness = false
+
+[[bench]]
+name = "block_cache_uppercase"
+harness = false
+
+[[bench]]
+name = "same_file_name_scan"
+harness = false
+
+[[bench]]
+name = "hatch_spans_sort"
+harness = false
+
+[[bench]]
+name = "properties_attr_key"
+harness = false
+
+[[bench]]
+name = "selected_handles_in_order"
+harness = false
+
+[[bench]]
+name = "dependency_signature_normalize"
+harness = false
+
+[[bench]]
+name = "sysfont_family_sort"
+harness = false
+
+[[bench]]
+name = "i18n_marker_replace_guard"
+harness = false
+
+[[bench]]
+name = "wirename_preview_prefix"
+harness = false
+
+[[bench]]
+name = "resident_tess_order"
+harness = false
+
+[[bench]]
+name = "highlight_classify_capacity"
+harness = false
+
+[[bench]]
+name = "finalize_wirename"
+harness = false
+
+[[bench]]
+name = "clean_searchable_text"
+harness = false
+
+[[bench]]
+name = "layer_counts_hash"
+harness = false
+
+[[bench]]
+name = "panel_measure_key"
+harness = false
+
+[[bench]]
+name = "resident_pass_scan"
+harness = false
+
+[[bench]]
+name = "highlight_wire_counts"
+harness = false
+
+[[bench]]
+name = "preview_transform_identity"
+harness = false
+
+[[bench]]
+name = "named_selections_key_hash"
+harness = false
+
+[[bench]]
+name = "constraint_fingerprint_fold"
+harness = false
+
+[[bench]]
+name = "ttf_glyph_cache_borrow_key"
+harness = false
+
+[[bench]]
+name = "shx_cache_borrow_key"
+harness = false
+
+[[bench]]
+name = "glyph_vertices_corners"
+harness = false
+
+[[bench]]
+name = "viewport_hidden_handles_once"
+harness = false
+
+[[bench]]
+name = "grip_list_slice"
+harness = false
+
+[[bench]]
+name = "solid_history_grip_memo"
+harness = false
+
+[[bench]]
+name = "source_registry_running_total"
+harness = false
+
+[[bench]]
+name = "hatch_panel_layer_sort"
+harness = false
+
+[[bench]]
+name = "layer_eye_highlight_compare"
+harness = false
+
+[[bench]]
+name = "menu_grip_candidate_clone"
+harness = false
+
+[[bench]]
+name = "preview_wire_assembly"
+harness = false
+
+[[bench]]
+name = "wire_run_slice_upload"
+harness = false
+
+[[bench]]
+name = "ttf_glyph_cache_bound"
+harness = false
+
+[[bench]]
+name = "arc_refit_borrow"
+harness = false
+
+[[bench]]
+name = "annotation_context_parts"
+harness = false
+
+[[bench]]
+name = "shx_cache_bound"
+harness = false
+
+[[bench]]
+name = "dwf_dgn_cache_budget"
+harness = false
+
+[[bench]]
+name = "framed_spline_grips"
+harness = false
+
+[[bench]]
+name = "crowded_mid_skip"
+harness = false
+
+[[bench]]
+name = "pdf_vector_cache_budget"
+harness = false
+
+[[bench]]
+name = "civil_cache_bound"
+harness = false
+
+[[bench]]
+name = "sysfont_families_snapshot"
+harness = false
+
+[[bench]]
+name = "hover_exclusion_set"
+harness = false
+
+[[bench]]
+name = "grip_overlay_capacity"
+harness = false
+
+[[bench]]
+name = "layer_tree_selected_hash"
+harness = false
+
+[[bench]]
+name = "source_registry_retention"
+harness = false
+
+[[bench]]
+name = "history_drop_queue_bound"
+harness = false
+
+[[test]]
+name = "active_space_roundtrip"
+path = "tests/active_space_roundtrip.rs"
+
+[[test]]
+name = "annotative_context_roundtrip"
+path = "tests/annotative_context_roundtrip.rs"
+
+[[test]]
+name = "annotative_context_synthesis"
+path = "tests/annotative_context_synthesis.rs"
+
+[[test]]
+name = "annotative_dim_picture"
+path = "tests/annotative_dim_picture.rs"
+
+[[test]]
+name = "block_hatch_export"
+path = "tests/block_hatch_export.rs"
+
+[[test]]
+name = "block_text_draw_depth"
+path = "tests/block_text_draw_depth.rs"
+
+[[test]]
+name = "default_lineweight"
+path = "tests/default_lineweight.rs"
+
+[[test]]
+name = "dim_copy_check"
+path = "tests/dim_copy_check.rs"
+
+[[test]]
+name = "dim_leader_render_check"
+path = "tests/dim_leader_render_check.rs"
+
+[[test]]
+name = "dim_line_color_roundtrip"
+path = "tests/dim_line_color_roundtrip.rs"
+
+[[test]]
+name = "explode_regression"
+path = "tests/explode_regression.rs"
+
+[[test]]
+name = "flatten_regression"
+path = "tests/flatten_regression.rs"
+
+[[test]]
+name = "geodata_roundtrip"
+path = "tests/geodata_roundtrip.rs"
+
+[[test]]
+name = "hatch_shader_lod"
+path = "tests/hatch_shader_lod.rs"
+
+[[test]]
+name = "headless_session"
+path = "tests/headless_session.rs"
+
+[[test]]
+name = "mesh_shader_limits"
+path = "tests/mesh_shader_limits.rs"
+
+[[test]]
+name = "page_setup_root_repair"
+path = "tests/page_setup_root_repair.rs"
+
+[[test]]
+name = "parametric_constraints_solve"
+path = "tests/parametric_constraints_solve.rs"
+
+[[test]]
+name = "pdf_export_images_check"
+path = "tests/pdf_export_images_check.rs"
+
+[[test]]
+name = "pdf_export_text_check"
+path = "tests/pdf_export_text_check.rs"
+
+[[test]]
+name = "pdf_page_tree_cycle"
+path = "tests/pdf_page_tree_cycle.rs"
+
+[[test]]
+name = "presspull_curved_boundary"
+path = "tests/presspull_curved_boundary.rs"
+
+[[test]]
+name = "scale_list_nan"
+path = "tests/scale_list_nan.rs"
+
+[[test]]
+name = "section_plane_roundtrip"
+path = "tests/section_plane_roundtrip.rs"
+
+[[test]]
+name = "text_font_rendering"
+path = "tests/text_font_rendering.rs"
+
+[[test]]
+name = "text_shader_minification"
+path = "tests/text_shader_minification.rs"
+
+[[test]]
+name = "ucs_face_plane"
+path = "tests/ucs_face_plane.rs"
+
+[[test]]
+name = "viewport_dash_phase_plot"
+path = "tests/viewport_dash_phase_plot.rs"
+
+[[test]]
+name = "viewport_wide_polyline_plot_width"
+path = "tests/viewport_wide_polyline_plot_width.rs"
+
+[[test]]
+name = "xclip_plot_test"
+path = "tests/xclip_plot_test.rs"
+
+[[test]]
+name = "zoom_extents_coverage"
+path = "tests/zoom_extents_coverage.rs"
+
+[[test]]
+name = "zoom_extents_xline"
+path = "tests/zoom_extents_xline.rs"
+
+# These two suites share helpers, so they stay in one binary.
+[[test]]
+name = "entity_roundtrip"
+path = "tests/entity_roundtrip.rs"
+
+# rfd has no Android backend; there `rfd_android` stands in under its name.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = "0.18"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rfd_android = { path = "crates/rfd_android" }

@@ -1,18 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="64" height="64">
-  <defs>
-    <clipPath id="sq">
-      <rect x="4" y="4" width="16" height="16"/>
-    </clipPath>
-  </defs>
-  <!-- ANSI31: 45° diagonal hatch lines clipped to square -->
-  <g clip-path="url(#sq)">
-    <line x1="-2" y1="22" x2="22" y2="-2" stroke="#4cc9f0" stroke-width="1.2"/>
-    <line x1="2"  y1="26" x2="26" y2="2"  stroke="#4cc9f0" stroke-width="1.2"/>
-    <line x1="-6" y1="18" x2="18" y2="-6" stroke="#4cc9f0" stroke-width="1.2"/>
-    <line x1="-10" y1="14" x2="14" y2="-10" stroke="#4cc9f0" stroke-width="1.2"/>
-    <line x1="6"  y1="30" x2="30" y2="6"  stroke="#4cc9f0" stroke-width="1.2"/>
-    <line x1="10" y1="34" x2="34" y2="10" stroke="#4cc9f0" stroke-width="1.2"/>
-  </g>
-  <!-- Square boundary -->
-  <rect x="4" y="4" width="16" height="16" stroke="#e0e0e0" stroke-width="1.5" fill="none"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><path d="M1.5 1.5H14.5V14.5H1.5Z" fill="none" stroke="#ffffff"/><path d="M2 4L4 2" fill="none" stroke="#4a9eff"/><path d="M2 8L8 2" fill="none" stroke="#4a9eff"/><path d="M2 12L12 2" fill="none" stroke="#4a9eff"/><path d="M4 14L14 4" fill="none" stroke="#4a9eff"/><path d="M8 14L14 8" fill="none" stroke="#4a9eff"/><path d="M12 14L14 12" fill="none" stroke="#4a9eff"/></svg>

@@ -1,8 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <line x1="3" y1="14" x2="21" y2="14" stroke="#4cc9f0" stroke-width="1.4"/>
-  <polygon points="3,12 3,16 5,14" fill="#4cc9f0"/>
-  <polygon points="21,12 21,16 19,14" fill="#4cc9f0"/>
-  <line x1="3" y1="8" x2="3" y2="14" stroke="#e0e0e0" stroke-width="1.0"/>
-  <line x1="21" y1="8" x2="21" y2="14" stroke="#e0e0e0" stroke-width="1.0"/>
-  <polyline points="9,14 11,11 13,17 15,14" fill="none" stroke="#e0e0e0" stroke-width="1.2"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><path d="M 0.5 0.5 A 13.85 13.85 0 0 1 14.5 14.5" fill="none" stroke="#ffffff"/><path d="M1.5 13.5L5.5 9.5L6.5 12.5L9.5 8.5" fill="none" stroke="#f0c040"/><path d="M10.5 7.5L7.5 8.5L9.5 11.5Z" fill="#f0c040"/></svg>

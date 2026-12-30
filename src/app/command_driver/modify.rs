@@ -1,0 +1,1235 @@
+use super::*;
+use crate::command::result::DocumentEdit;
+
+impl OpenCADStudio {
+    pub(super) fn handle_lengthen_entity(
+        &mut self,
+        handle: Handle,
+        pick_pt: glam::DVec3,
+        mode: crate::modules::draw::modify::lengthen::LenMode,
+    ) -> Option<Task<Message>> {
+        let i = self.active_tab;
+        if self.reject_locked_edit(i, handle) {
+            return Some(Task::none());
+        }
+        use crate::modules::draw::modify::lengthen::lengthen_entity;
+        let result = self.tabs[i]
+            .scene
+            .session.document
+            .get_entity(handle)
+            .and_then(|e| lengthen_entity(e, pick_pt.as_vec3(), &mode));
+        match result {
+            Some(new_entity) => {
+                let label = self.history_label_from_active_cmd(i, "LENGTHEN");
+                self.push_undo_snapshot(i, label);
+                self.replace_command_entity(i, handle, vec![new_entity]);
+                self.tabs[i].dirty = true;
+                self.command_line
+                    .push_output(crate::t!("LENGTHEN: applied.").as_ref());
+                self.refresh_properties();
+            }
+            None => {
+                self.command_line
+                    .push_error(crate::t!("LENGTHEN: entity type not supported.").as_ref());
+            }
+        }
+        self.tabs[i].active_cmd = None;
+        self.tabs[i].snap_result = None;
+        self.tabs[i].scene.clear_preview_wire();
+        self.restore_pre_cmd_tangent();
+        None
+    }
+
+    pub(super) fn handle_divide_entity(
+        &mut self,
+        handle: Handle,
+        n: usize,
+        marker: Option<crate::command::CurveMarker>,
+    ) {
+        let i = self.active_tab;
+        use crate::modules::draw::inquiry::divide::divide_entity;
+        let pts = self.tabs[i]
+            .scene
+            .session.document
+            .get_entity(handle)
+            .map(|e| divide_entity(e, n, marker.as_ref()))
+            .unwrap_or_default();
+        let count = pts.len();
+        if count > 0 {
+            self.push_undo_snapshot(i, "DIVIDE");
+            let layer = self.tabs[i].active_layer.clone();
+            let markers = pts
+                .into_iter()
+                .map(|mut p| {
+                    p.as_entity_mut().set_layer(layer.clone());
+                    p
+                })
+                .collect();
+            self.tabs[i].scene.add_entities(markers);
+            self.tabs[i].dirty = true;
+            self.command_line
+                .push_output(crate::tf!("DIVIDE: {count} marker(s) placed.").as_ref());
+        } else {
+            self.command_line
+                .push_error(crate::t!("DIVIDE: entity type not supported or N < 2.").as_ref());
+        }
+        self.tabs[i].active_cmd = None;
+        self.tabs[i].snap_result = None;
+        self.tabs[i].scene.clear_preview_wire();
+        self.restore_pre_cmd_tangent();
+    }
+
+    pub(super) fn handle_measure_entity(&mut self, result: CmdResult) {
+        let i = self.active_tab;
+        let CmdResult::Edit(DocumentEdit::MeasureEntity {
+            handle,
+            segment_length,
+            pick_point,
+            marker,
+        }) = result
+        else {
+            unreachable!("router only routes the matching variant");
+        };
+        use crate::modules::draw::inquiry::divide::measure_entity;
+        let pts = self.tabs[i]
+            .scene
+            .session.document
+            .get_entity(handle)
+            .map(|e| measure_entity(e, segment_length, pick_point, marker.as_ref()))
+            .unwrap_or_default();
+        let count = pts.len();
+        if count > 0 {
+            self.push_undo_snapshot(i, "MEASURE");
+            let layer = self.tabs[i].active_layer.clone();
+            let markers = pts
+                .into_iter()
+                .map(|mut p| {
+                    p.as_entity_mut().set_layer(layer.clone());
+                    p
+                })
+                .collect();
+            self.tabs[i].scene.add_entities(markers);
+            self.tabs[i].dirty = true;
+            self.command_line
+                .push_output(crate::tf!("MEASURE: {count} marker(s) placed.").as_ref());
+        } else {
+            self.command_line
+                .push_output(crate::t!("MEASURE: 0 markers placed.").as_ref());
+        }
+        self.tabs[i].active_cmd = None;
+        self.tabs[i].snap_result = None;
+        self.tabs[i].scene.clear_preview_wire();
+        self.restore_pre_cmd_tangent();
+    }
+
+    pub(super) fn handle_pedit_op(
+        &mut self,
+        handle: Handle,
+        op: crate::modules::draw::modify::pedit::PeditOp,
+    ) -> Task<Message> {
+        let i = self.active_tab;
+        self.apply_pedit_result(i, handle, op)
+    }
+
+    pub(super) fn handle_join_to_source(
+        &mut self,
+        source: Handle,
+        handles: Vec<Handle>,
+    ) -> Option<Task<Message>> {
+        let i = self.active_tab;
+        if self.reject_locked_edit(i, source) {
+            return Some(Task::none());
+        }
+        let joined = self.tabs[i]
+            .scene
+            .session.document
+            .get_entity(source)
+            .and_then(|entity| {
+                let candidates: Vec<_> = handles
+                    .iter()
+                    .filter(|handle| {
+                        **handle != source && !self.tabs[i].scene.is_layer_locked(**handle)
+                    })
+                    .filter_map(|handle| {
+                        self.tabs[i]
+                            .scene
+                            .session.document
+                            .get_entity(*handle)
+                            .map(|entity| (*handle, entity))
+                    })
+                    .collect();
+                crate::modules::draw::modify::join::join_to_source(entity, &candidates)
+            });
+        let line_source = matches!(
+            self.tabs[i].scene.session.document.get_entity(source),
+            Some(document::EntityType::Line(_))
+        );
+        if let Some((replacement, consumed)) = joined {
+            self.push_undo_snapshot(i, "JOIN");
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(source) {
+                *entity = replacement;
+            }
+            self.tabs[i].scene.erase_entities(&consumed);
+            self.tabs[i].scene.refresh_fill_model(source);
+            self.tabs[i]
+                .scene
+                .bump_entities(&[(source, crate::scene::ChangeKind::Modified)]);
+            self.tabs[i].dirty = true;
+            let count = consumed.len();
+            let message = match self.tabs[i].scene.session.document.get_entity(source) {
+                Some(document::EntityType::Arc(_) | document::EntityType::Ellipse(_)) if count == 1 => {
+                    crate::tf!("{count} arc joined to source")
+                }
+                Some(document::EntityType::Arc(_) | document::EntityType::Ellipse(_)) => {
+                    crate::tf!("{count} arcs joined to source")
+                }
+                Some(document::EntityType::Line(_)) if line_source && count == 1 => {
+                    crate::tf!("{count} line joined to source")
+                }
+                Some(document::EntityType::Line(_)) if line_source => {
+                    crate::tf!("{count} lines joined to source")
+                }
+                _ => crate::tf!("{count} segments added to polyline"),
+            };
+            self.command_line.push_output(message.as_ref());
+            self.refresh_properties();
+        } else {
+            self.command_line
+                .push_info("JOIN: no compatible objects joined to source.");
+        }
+        self.tabs[i].active_cmd = None;
+        self.tabs[i].snap_result = None;
+        self.tabs[i].scene.clear_preview_wire();
+        self.restore_pre_cmd_tangent();
+        None
+    }
+
+    pub(super) fn handle_join_entities(&mut self, handles: Vec<Handle>) -> Option<Task<Message>> {
+        let i = self.active_tab;
+        if let Some(handle) = handles
+            .iter()
+            .find(|handle| self.tabs[i].scene.is_layer_locked(**handle))
+        {
+            self.reject_locked_edit(i, *handle);
+            return Some(Task::none());
+        }
+        use crate::modules::draw::modify::join::join_entities;
+        let pairs: Vec<_> = handles
+            .iter()
+            .filter_map(|&h| self.tabs[i].scene.session.document.get_entity(h).map(|e| (h, e)))
+            .collect();
+        let discarded_note = |discarded: usize| match discarded {
+            0 => String::new(),
+            1 => crate::t!(", 1 object discarded from the operation").into_owned(),
+            count => crate::tf!(", {count} objects discarded from the operation").into_owned(),
+        };
+        match join_entities(&pairs) {
+            Some((to_remove, merged)) => {
+                // The reference's summary: what went in and what came out.
+                let count_in = to_remove.len();
+                let joined: Vec<&document::EntityType> = pairs
+                    .iter()
+                    .filter(|(h, _)| to_remove.contains(h))
+                    .map(|(_, e)| *e)
+                    .collect();
+                let all = |test: fn(&document::EntityType) -> bool| joined.iter().all(|e| test(e));
+                let polylines = joined
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            document::EntityType::LwPolyline(_)
+                                | document::EntityType::Polyline2D(_)
+                        )
+                    })
+                    .count();
+                let summary = match (merged.as_slice(), merged.len()) {
+                    ([document::EntityType::Line(_)], _)
+                        if all(|e| matches!(e, document::EntityType::Line(_))) =>
+                    {
+                        crate::tf!("{count_in} lines joined into 1 line").into_owned()
+                    }
+                    ([document::EntityType::Arc(_)], _)
+                        if all(|e| matches!(e, document::EntityType::Arc(_))) =>
+                    {
+                        crate::tf!("{count_in} arcs joined into 1 arc").into_owned()
+                    }
+                    ([document::EntityType::Ellipse(_)], _)
+                        if all(|e| matches!(e, document::EntityType::Ellipse(_))) =>
+                    {
+                        crate::tf!("{count_in} arcs joined into 1 arc").into_owned()
+                    }
+                    (_, 1) if polylines > 0 => {
+                        let count = count_in - polylines;
+                        if count == 1 {
+                            crate::t!("1 segment joined into 1 polyline").into_owned()
+                        } else {
+                            crate::tf!("{count} segments joined into 1 polyline").into_owned()
+                        }
+                    }
+                    (_, 1) => crate::tf!("{count_in} objects converted to 1 polyline").into_owned(),
+                    (_, count) => {
+                        crate::tf!("{count_in} objects converted to {count} polylines").into_owned()
+                    }
+                } + &discarded_note(pairs.len() - count_in);
+                let label = self.history_label_from_active_cmd(i, "JOIN");
+                self.push_undo_snapshot(i, label);
+                // Each result of the same type is the first object of its
+                // chain, extended.
+                let kept: Vec<Handle> = merged.iter().map(|e| e.common().handle).collect();
+                let consumed: Vec<Handle> = to_remove
+                    .into_iter()
+                    .filter(|handle| !kept.contains(handle))
+                    .collect();
+                self.tabs[i].scene.erase_entities(&consumed);
+                for entity in merged {
+                    let handle = entity.common().handle;
+                    self.replace_command_entity(i, handle, vec![entity]);
+                }
+                self.tabs[i].dirty = true;
+                self.tabs[i].scene.clear_preview_wire();
+                self.tabs[i].active_cmd = None;
+                self.tabs[i].snap_result = None;
+                self.restore_pre_cmd_tangent();
+                self.command_line.push_output(&summary);
+                self.refresh_properties();
+            }
+            None => {
+                let count = pairs.len();
+                self.tabs[i].active_cmd = None;
+                self.tabs[i].snap_result = None;
+                self.tabs[i].scene.clear_preview_wire();
+                self.restore_pre_cmd_tangent();
+                self.command_line.push_output(
+                    crate::tf!("0 objects joined, {count} objects discarded from the operation")
+                        .as_ref(),
+                );
+            }
+        }
+        None
+    }
+
+    pub(super) fn handle_break_entity(
+        &mut self,
+        handle: Handle,
+        p1: glam::DVec3,
+        p2: glam::DVec3,
+    ) -> Option<Task<Message>> {
+        let i = self.active_tab;
+        if self.reject_locked_edit(i, handle) {
+            return Some(Task::none());
+        }
+        use crate::modules::draw::modify::break_cmd::break_entity;
+        let up = self.tabs[i].ucs_xform().axes().3;
+        let replacement = self.tabs[i]
+            .scene
+            .session.document
+            .get_entity(handle)
+            .and_then(|e| break_entity(e, p1, p2, up));
+        match replacement {
+            Some(frags) => {
+                let unchanged = frags.len() == 1
+                    && self.tabs[i]
+                        .scene
+                        .session.document
+                        .get_entity(handle)
+                        .is_some_and(|original| {
+                            let mut fragment = frags[0].clone();
+                            fragment.common_mut().handle = handle;
+                            &fragment == original
+                        });
+                if unchanged {
+                    self.tabs[i].active_cmd = None;
+                    self.tabs[i].snap_result = None;
+                    self.tabs[i].scene.clear_preview_wire();
+                    self.restore_pre_cmd_tangent();
+                    self.command_line.push_output("BREAK: no geometry changed.");
+                    return Some(Task::none());
+                }
+                let label = self.history_label_from_active_cmd(i, "BREAK");
+                self.push_undo_snapshot(i, label);
+                let count = frags.len();
+                self.replace_command_entity(i, handle, frags);
+                self.tabs[i].dirty = true;
+                self.tabs[i].scene.clear_preview_wire();
+                self.tabs[i].active_cmd = None;
+                self.tabs[i].snap_result = None;
+                self.restore_pre_cmd_tangent();
+                self.command_line
+                    .push_output(crate::tf!("BREAK: {} fragment(s).", count).as_ref());
+                self.refresh_properties();
+            }
+            None => {
+                self.tabs[i].active_cmd = None;
+                self.tabs[i].snap_result = None;
+                self.tabs[i].scene.clear_preview_wire();
+                self.restore_pre_cmd_tangent();
+                self.command_line
+                    .push_error(crate::t!("BREAK: entity type not supported.").as_ref());
+            }
+        }
+        None
+    }
+
+    pub(super) fn handle_hatchedit_apply(&mut self, result: CmdResult) -> Option<Task<Message>> {
+        let i = self.active_tab;
+        let CmdResult::Edit(DocumentEdit::HatcheditApply {
+            handle,
+            name,
+            scale,
+            angle,
+            operation,
+        }) = result
+        else {
+            unreachable!("router only routes the matching variant");
+        };
+        if self.reject_locked_edit(i, handle) {
+            return Some(Task::none());
+        }
+        if !matches!(
+            self.tabs[i].scene.session.document.get_entity(handle),
+            Some(document::EntityType::Hatch(_))
+        ) {
+            self.command_line
+                .push_error(crate::t!("HATCHEDIT: hatch entity not found.").as_ref());
+        } else {
+            use crate::command::{CadCommand, HatchEditOperation};
+            let pick = match &operation {
+                HatchEditOperation::PickBoundary { select } => Some(*select),
+                _ => None,
+            };
+            if pick.is_some() || matches!(&operation, HatchEditOperation::BeginAssociate) {
+                let associative = pick.is_none() && matches!(self.tabs[i].scene.session.document.get_entity(handle),Some(document::EntityType::Hatch(h)) if h.is_associative);
+                if associative {
+                    self.command_line
+                        .push_info("HATCHEDIT: hatch is already associative.");
+                    self.tabs[i].active_cmd = None;
+                } else {
+                    let plane = match self.tabs[i].scene.session.document.get_entity(handle) {
+                        Some(document::EntityType::Hatch(h)) => {
+                            let storage = crate::entities::curve::ocs_plane(h.normal, h.elevation);
+                            crate::command::WorkingPlane::new(
+                                glam::DVec3::from_array(storage.origin),
+                                glam::DVec3::from_array(storage.x_axis),
+                                glam::DVec3::from_array(storage.y_axis),
+                            )
+                        }
+                        _ => self.tabs[i].ucs_xform().working_plane(),
+                    };
+                    let mut sources = self.tabs[i].scene.boundary_sources_on_plane(plane, 1e-6);
+                    sources.remove(&handle);
+                    let command =
+                        crate::modules::draw::draw::hatchedit::HatcheditCommand::for_association(
+                            handle, name, scale, angle, plane, sources,
+                        );
+                    let command = if pick == Some(true) {
+                        command.selecting_objects()
+                    } else {
+                        command
+                    };
+                    let command = if pick.is_some() { command.adding() } else { command };
+                    self.tabs[i].scene.session.deselect_all();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                }
+                return Some(Task::none());
+            }
+            if let HatchEditOperation::DrawOrderBoundary { above } = &operation {
+                let references: Vec<_> = match self.tabs[i].scene.session.document.get_entity(handle) {
+                    Some(document::EntityType::Hatch(h)) => h
+                        .paths
+                        .iter()
+                        .flat_map(|p| p.boundary_handles.iter())
+                        .filter(|h| self.tabs[i].scene.session.document.get_entity(**h).is_some())
+                        .map(|h| format!("{:X}", h.value()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                self.tabs[i].active_cmd = None;
+                if references.is_empty() {
+                    self.command_line
+                        .push_info("HATCHEDIT: no associated boundary objects.");
+                    return Some(Task::none());
+                }
+                self.tabs[i].scene.session.deselect_all();
+                self.tabs[i].scene.select_entity(handle, false);
+                let command = format!(
+                    "DRAWORDER {} {}",
+                    if *above { "ABOVE" } else { "UNDER" },
+                    references.join(" ")
+                );
+                return Some(self.dispatch_families(&command, i).unwrap_or_else(Task::none));
+            }
+            if matches!(
+                &operation,
+                HatchEditOperation::DrawOrderFront | HatchEditOperation::DrawOrderBack
+            ) {
+                let command = if matches!(&operation, HatchEditOperation::DrawOrderFront) {
+                    "DRAWORDER FRONT"
+                } else {
+                    "DRAWORDER BACK"
+                };
+                self.tabs[i].scene.session.deselect_all();
+                self.tabs[i].scene.select_entity(handle, false);
+                self.tabs[i].active_cmd = None;
+                return Some(self.dispatch_families(command, i).unwrap_or_else(Task::none));
+            }
+            self.push_undo_snapshot(i, "HATCHEDIT");
+            match operation {
+                HatchEditOperation::Appearance {
+                    color,
+                    layer,
+                    transparency,
+                } => {
+                    let layer = layer.map(|name| {
+                        if name == "." {
+                            self.tabs[i].active_layer.clone()
+                        } else {
+                            name
+                        }
+                    });
+                    if layer
+                        .as_ref()
+                        .is_some_and(|name| self.tabs[i].scene.session.document.layers.get(name).is_none())
+                    {
+                        self.discard_last_undo_entry(i);
+                        self.command_line.push_error("HATCHEDIT: layer not found.");
+                        return Some(Task::none());
+                    }
+                    if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
+                        let common = entity.common_mut();
+                        if let Some(value) = color {
+                            common.color = value;
+                            common.color_name = None;
+                            common.color_book_handle = None;
+                        }
+                        if let Some(value) = layer {
+                            common.layer = value;
+                        }
+                        if let Some(value) = transparency {
+                            common.transparency = value;
+                        }
+                    }
+                    self.tabs[i].scene.refresh_fill_model(handle);
+                    self.tabs[i]
+                        .scene
+                        .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+                    self.refresh_properties();
+                }
+                HatchEditOperation::Update {
+                    origin,
+                    store_origin,
+                    disassociate,
+                    style,
+                    annotative,
+                } => {
+                    if store_origin {
+                        if let Some((x, y)) = origin {
+                            if !self.tabs[i].scene.session.document.set_hatch_origin([x, y]) {
+                                self.discard_last_undo_entry(i);
+                                self.command_line
+                                    .push_error("HATCHEDIT: cannot store default origin.");
+                                return Some(Task::none());
+                            }
+                        }
+                    }
+                    if let Some(document::EntityType::Hatch(hatch)) =
+                        self.tabs[i].scene.session.document.get_entity_mut(handle)
+                    {
+                        if !name.is_empty() && name != hatch.pattern.name {
+                            if let Some(entry) = crate::scene::model::hatch_patterns::find(&name) {
+                                let mut pattern =
+                                    crate::scene::model::hatch_patterns::build_dxf_pattern(entry);
+                                crate::entities::hatch::scale_pattern_geometry(
+                                    &mut pattern,
+                                    scale.max(1.0e-6) as f64,
+                                );
+                                crate::entities::hatch::rotate_pattern_geometry(
+                                    &mut pattern,
+                                    (angle as f64).to_radians(),
+                                );
+                                let origin = hatch.pattern_origin();
+                                crate::entities::hatch::translate_pattern_geometry(
+                                    &mut pattern,
+                                    origin.x,
+                                    origin.y,
+                                );
+                                hatch.pattern = pattern;
+                                hatch.is_solid = matches!(
+                                    entry.gpu,
+                                    crate::scene::model::hatch_model::HatchPattern::Solid
+                                );
+                                hatch.pattern_type =
+                                    document::entities::HatchPatternType::Predefined;
+                                hatch.gradient_color.enabled = false;
+                            }
+                        } else {
+                            let requested_scale = scale.max(1.0e-6) as f64;
+                            if hatch.pattern_scale > 1.0e-12 {
+                                let factor = requested_scale / hatch.pattern_scale;
+                                hatch.scale_pattern_about_origin(factor);
+                            }
+                            let requested_angle = (angle as f64).to_radians();
+                            let delta = requested_angle - hatch.pattern_angle;
+                            hatch.rotate_pattern_about_origin(delta);
+                        }
+                        hatch.pattern_scale = scale.max(1.0e-6) as f64;
+                        hatch.pattern_angle = (angle as f64).to_radians();
+                        if let Some((x, y)) = origin {
+                            hatch.set_pattern_origin(document::types::Vector2::new(x, y));
+                        }
+                        if disassociate {
+                            for path in &mut hatch.paths {
+                                path.boundary_handles.clear();
+                                path.flags.set_external(false);
+                            }
+                            hatch.is_associative = false;
+                        }
+                        if let Some(style) = style {
+                            hatch.style = style;
+                        }
+                    }
+                    if let Some(value) = annotative {
+                        crate::scene::annotative::set_entity_annotative(
+                            &mut self.tabs[i].scene.session.document,
+                            handle,
+                            value,
+                        );
+                        if value {
+                            if let Some(scale_handle) =
+                                self.tabs[i].scene.creation_annotation_scale_handle()
+                            {
+                                crate::scene::annotative::create_annotation_context(
+                                    &mut self.tabs[i].scene.session.document,
+                                    handle,
+                                    scale_handle,
+                                );
+                            }
+                        }
+                    }
+                    self.tabs[i].scene.refresh_fill_model(handle);
+                    self.tabs[i]
+                        .scene
+                        .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+                }
+                HatchEditOperation::AddBoundaries(handles) => {
+                    self.tabs[i]
+                        .scene
+                        .edit_hatch_boundary_handles(handle, &handles, true);
+                }
+                HatchEditOperation::RemoveBoundaries(handles) => {
+                    self.tabs[i]
+                        .scene
+                        .edit_hatch_boundary_handles(handle, &handles, false);
+                }
+                HatchEditOperation::RemovePathsAt(points) => {
+                    let removed = match self.tabs[i].scene.session.document.get_entity_mut(handle) {
+                        Some(document::EntityType::Hatch(hatch)) => {
+                            crate::modules::draw::draw::hatchedit::remove_hatch_paths_near(
+                                hatch, &points,
+                            )
+                        }
+                        _ => 0,
+                    };
+                    if removed == 0 {
+                        self.discard_last_undo_entry(i);
+                        self.command_line
+                            .push_error("HATCHEDIT: a hatch keeps at least one boundary.");
+                        self.tabs[i].active_cmd = None;
+                        return Some(Task::none());
+                    }
+                    self.tabs[i].scene.refresh_fill_model(handle);
+                    self.tabs[i]
+                        .scene
+                        .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+                }
+                HatchEditOperation::AddPaths(paths) => {
+                    if paths.is_empty() {
+                        self.discard_last_undo_entry(i);
+                        return Some(Task::none());
+                    }
+                    self.tabs[i].scene.add_hatch_paths(handle, paths);
+                }
+                HatchEditOperation::AssociatePaths(paths) => {
+                    if paths.is_empty()
+                        || paths.iter().any(|path| {
+                            path.boundary_handles.is_empty()
+                                || path.boundary_handles.iter().any(|source| {
+                                    self.tabs[i].scene.session.document.get_entity(*source).is_none()
+                                })
+                        })
+                    {
+                        self.discard_last_undo_entry(i);
+                        self.command_line
+                            .push_error("HATCHEDIT: associated boundary is no longer available.");
+                        return Some(Task::none());
+                    }
+                    self.tabs[i].scene.replace_hatch_association(handle, paths);
+                }
+                HatchEditOperation::RecreateBoundary { associate, region } => {
+                    let source = self.tabs[i].scene.session.document.get_entity(handle).cloned();
+                    if let Some(document::EntityType::Hatch(source)) = source {
+                        let storage =
+                            crate::entities::curve::ocs_plane(source.normal, source.elevation);
+                        let plane = crate::command::WorkingPlane::new(
+                            glam::DVec3::from_array(storage.origin),
+                            glam::DVec3::from_array(storage.x_axis),
+                            glam::DVec3::from_array(storage.y_axis),
+                        );
+                        let (entities, path_groups) = if region {
+                            let loops = source
+                                .paths
+                                .iter()
+                                .map(|path| {
+                                    path.edges
+                                        .iter()
+                                        .map(crate::entities::hatch::edge_curve)
+                                        .collect::<Option<Vec<_>>>()
+                                })
+                                .collect::<Option<Vec<_>>>();
+                            let Some(loops) = loops.filter(|loops| {
+                                !loops.is_empty() && loops.iter().all(|ring| !ring.is_empty())
+                            }) else {
+                                self.discard_last_undo_entry(i);
+                                self.command_line
+                                    .push_error("HATCHEDIT: boundary cannot form a region.");
+                                return Some(Task::none());
+                            };
+                            let contained = loops
+                                .iter()
+                                .enumerate()
+                                .map(|(inner, ring)| {
+                                    let seed = ring[0].point_at(0.0);
+                                    loops
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(outer, boundary)| {
+                                            inner != outer
+                                                && ocs_geom::geom2d::contains(
+                                                    boundary,
+                                                    seed,
+                                                    ocs_geom::geom2d::Tolerance::new(1e-6),
+                                                )
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect::<Vec<_>>();
+                            let depths = contained
+                                .iter()
+                                .map(|row| row.iter().filter(|inside| **inside).count())
+                                .collect::<Vec<_>>();
+                            let groups = depths
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, depth)| **depth % 2 == 0)
+                                .map(|(outer, depth)| {
+                                    let mut indices = vec![outer];
+                                    indices.extend((0..loops.len()).filter(|inner| {
+                                        depths[*inner] == *depth + 1 && contained[*inner][outer]
+                                    }));
+                                    indices
+                                })
+                                .collect::<Vec<_>>();
+                            let entities = groups
+                                .iter()
+                                .map(|indices| {
+                                    let profiles = indices
+                                        .iter()
+                                        .map(|index| loops[*index].clone())
+                                        .collect::<Vec<_>>();
+                                    crate::scene::model::presspull_model::region_from_loops(
+                                        &profiles, plane,
+                                    )
+                                })
+                                .collect::<Option<Vec<_>>>();
+                            let Some(entities) = entities else {
+                                self.discard_last_undo_entry(i);
+                                self.command_line
+                                    .push_error("HATCHEDIT: boundary cannot form a region.");
+                                return Some(Task::none());
+                            };
+                            (entities, groups)
+                        } else {
+                            let rings = crate::scene::hatch_boundary_rings(&source);
+                            if rings.len() != source.paths.len() {
+                                self.discard_last_undo_entry(i);
+                                self.command_line
+                                    .push_error("HATCHEDIT: boundary cannot form a polyline.");
+                                return Some(Task::none());
+                            }
+                            let entities = crate::scene::boundary_entities(&rings, plane);
+                            if entities.len() != source.paths.len() {
+                                self.discard_last_undo_entry(i);
+                                self.command_line
+                                    .push_error("HATCHEDIT: boundary cannot form a polyline.");
+                                return Some(Task::none());
+                            }
+                            let groups = (0..entities.len()).map(|index| vec![index]).collect();
+                            (entities, groups)
+                        };
+                        let mut path_handles = vec![None; source.paths.len()];
+                        for (entity, paths) in entities.into_iter().zip(path_groups) {
+                            if let Some(boundary) = self.commit_entity_handle(entity) {
+                                for path in paths {
+                                    if let Some(slot) = path_handles.get_mut(path) {
+                                        *slot = Some(boundary);
+                                    }
+                                }
+                            }
+                        }
+                        if associate {
+                            if let Some(document::EntityType::Hatch(hatch)) =
+                                self.tabs[i].scene.session.document.get_entity_mut(handle)
+                            {
+                                for (path, boundary) in
+                                    hatch.paths.iter_mut().zip(path_handles.iter().copied())
+                                {
+                                    if let Some(boundary) = boundary {
+                                        path.boundary_handles = vec![boundary];
+                                        path.flags.set_external(true);
+                                    }
+                                }
+                                hatch.is_associative = path_handles.iter().all(Option::is_some);
+                            }
+                        }
+                        self.tabs[i]
+                            .scene
+                            .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+                    }
+                }
+                HatchEditOperation::Separate => {
+                    self.tabs[i].scene.separate_hatch(handle);
+                }
+                HatchEditOperation::DrawOrderFront
+                | HatchEditOperation::DrawOrderBack
+                | HatchEditOperation::DrawOrderBoundary { .. }
+                | HatchEditOperation::PickBoundary { .. }
+                | HatchEditOperation::BeginAssociate => unreachable!(),
+            }
+            self.tabs[i].dirty = true;
+            self.command_line
+                .push_output(crate::t!("HATCHEDIT: hatch updated.").as_ref());
+            // The hatch can stay selected: its area and loops changed.
+            self.refresh_properties();
+        }
+        self.tabs[i].active_cmd = None;
+        self.tabs[i].snap_result = None;
+        self.tabs[i].scene.clear_preview_wire();
+        self.restore_pre_cmd_tangent();
+        None
+    }
+
+    /// OK on the Hatch panel during HATCHEDIT: what changed on the panel
+    /// goes onto the hatch as one undo step, and HATCHEDIT ends.
+    /// HATCHEDIT's panel shows its edit on the hatch while it is open: the
+    /// edited fill stands in for the original until OK or Cancel (#3904).
+    pub(in crate::app) fn refresh_hatch_panel_preview(&mut self, i: usize) {
+        let edit = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|command| command.hatch_panel().and_then(|c| c.hatch_panel_edit()));
+        // HATCH's own panel has no edit: its preview is the new fill.
+        let Some((handle, before, after)) = edit else {
+            return;
+        };
+        if before == after {
+            self.tabs[i].scene.set_command_preview_hidden(&[]);
+            self.tabs[i].scene.set_command_preview_hatches(Vec::new());
+            return;
+        }
+        let Some(document::EntityType::Hatch(mut hatch)) =
+            self.tabs[i].scene.session.document.get_entity(handle).cloned()
+        else {
+            return;
+        };
+        apply_hatch_panel_props(&mut hatch, &before, &after);
+        let models = self.tabs[i]
+            .scene
+            .edited_hatch_preview(handle, &document::EntityType::Hatch(hatch));
+        self.tabs[i].scene.set_command_preview_hidden(&[handle]);
+        self.tabs[i].scene.set_command_preview_hatches(models);
+    }
+
+    pub(in crate::app) fn apply_hatch_panel_edit(
+        &mut self,
+        handle: document::Handle,
+        before: &crate::modules::draw::draw::hatch::HatchSettings,
+        after: &crate::modules::draw::draw::hatch::HatchSettings,
+    ) {
+        let i = self.active_tab;
+        let finish = |app: &mut Self| {
+            app.tabs[i].active_cmd = None;
+            app.tabs[i].snap_result = None;
+            app.tabs[i].scene.clear_preview_wire();
+            app.restore_pre_cmd_tangent();
+        };
+        if before == after {
+            finish(self);
+            return;
+        }
+        if self.reject_locked_edit(i, handle) {
+            return;
+        }
+        let Some(document::EntityType::Hatch(mut hatch)) =
+            self.tabs[i].scene.session.document.get_entity(handle).cloned()
+        else {
+            self.command_line
+                .push_error(crate::t!("HATCHEDIT: hatch entity not found.").as_ref());
+            finish(self);
+            return;
+        };
+        let layer = after
+            .layer
+            .clone()
+            .filter(|name| before.layer.as_ref() != Some(name));
+        if layer
+            .as_ref()
+            .is_some_and(|name| self.tabs[i].scene.session.document.layers.get(name).is_none())
+        {
+            self.command_line.push_error("HATCHEDIT: layer not found.");
+            return;
+        }
+        self.push_undo_snapshot(i, "HATCHEDIT");
+        let separate = after.separate && !before.separate;
+        let source_layer = hatch.common.layer.clone();
+        apply_hatch_panel_props(&mut hatch, before, after);
+        // A hatch on a locked layer takes no edit: it goes to its new layer once it is separated.
+        let new_layer = std::mem::replace(&mut hatch.common.layer, source_layer);
+        if !separate {
+            hatch.common.layer = new_layer.clone();
+        }
+        self.tabs[i]
+            .scene
+            .update_entity(document::EntityType::Hatch(hatch));
+        if after.annotative != before.annotative {
+            crate::scene::annotative::set_entity_annotative(
+                &mut self.tabs[i].scene.session.document,
+                handle,
+                after.annotative,
+            );
+            if after.annotative {
+                if let Some(scale) = self.tabs[i].scene.creation_annotation_scale_handle() {
+                    crate::scene::annotative::create_annotation_context(
+                        &mut self.tabs[i].scene.session.document,
+                        handle,
+                        scale,
+                    );
+                }
+            }
+        }
+        let handles = if separate {
+            let scene = &mut self.tabs[i].scene;
+            let handles = scene.separate_hatch(handle);
+            for &piece in &handles {
+                if let Some(mut entity) = scene.session.document.get_entity(piece).cloned() {
+                    entity.common_mut().layer = new_layer.clone();
+                    scene.update_entity(entity);
+                }
+            }
+            handles
+        } else {
+            vec![handle]
+        };
+        if after.draw_order != before.draw_order {
+            let _ = match after.draw_order {
+                1 => self.apply_draw_order(i, &handles, Some(false), None),
+                2 => self.apply_draw_order(i, &handles, Some(true), None),
+                _ => None,
+            };
+        }
+        self.tabs[i]
+            .scene
+            .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+        self.tabs[i].dirty = true;
+        self.refresh_properties();
+        self.command_line
+            .push_output(crate::t!("HATCHEDIT: hatch updated.").as_ref());
+        finish(self);
+    }
+
+    fn apply_pedit_result(
+        &mut self,
+        tab: usize,
+        handle: Handle,
+        op: crate::modules::draw::modify::pedit::PeditOp,
+    ) -> Task<Message> {
+        use crate::modules::draw::modify::pedit::{apply_pedit, convert_to_polyline, PeditOp};
+
+        // PEDIT Spline samples by the drawing's SPLINETYPE and SPLINESEGS.
+        {
+            let header = &self.tabs[tab].scene.session.document.header;
+            crate::entities::polyline::set_spline_type(header.spline_type);
+            crate::entities::polyline::set_spline_segments(header.spline_segments);
+        }
+
+        if !matches!(
+            &op,
+            PeditOp::Multiple(_, _) | PeditOp::JoinSelection(_, _, _)
+        ) && self.reject_locked_edit(tab, handle)
+        {
+            return Task::none();
+        }
+        match &op {
+            PeditOp::JoinSelection(handles, fuzz, kind) => {
+                let mut available = handles
+                    .iter()
+                    .filter_map(|handle| {
+                        if self.tabs[tab].scene.is_layer_locked(*handle) {
+                            return None;
+                        }
+                        self.tabs[tab]
+                            .scene
+                            .session.document
+                            .get_entity(*handle)
+                            .cloned()
+                            .map(|entity| (*handle, entity))
+                    })
+                    .collect::<Vec<_>>();
+                let connector_distance =
+                    crate::modules::draw::modify::pedit::selection_connector_distance(
+                        &available, *fuzz,
+                    );
+                let mut changes = Vec::new();
+                while !available.is_empty() {
+                    let (source_handle, source) = available.remove(0);
+                    let candidates = available
+                        .iter()
+                        .map(|(handle, entity)| (*handle, entity))
+                        .collect::<Vec<_>>();
+                    if let Some((mut result, consumed)) =
+                        crate::modules::draw::modify::pedit::join_selection_extend(
+                            &source,
+                            &candidates,
+                            *fuzz,
+                            *kind,
+                            connector_distance,
+                        )
+                    {
+                        *result.common_mut() = source.common().clone();
+                        available.retain(|(handle, _)| !consumed.contains(handle));
+                        changes.push((source_handle, result, consumed));
+                    }
+                }
+                if !changes.is_empty() {
+                    self.push_undo_snapshot(tab, "PEDIT");
+                    for (source, replacement, consumed) in changes {
+                        self.tabs[tab].scene.erase_entities(&consumed);
+                        self.tabs[tab].scene.update_entity(replacement.clone());
+                        if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
+                            for old in consumed {
+                                if let Some(c) = command.document_feedback_mut() { c.on_entity_replaced(old, &[source]) }
+                            }
+                            if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(replacement) }
+                        }
+                    }
+                    if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
+                        if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
+                    }
+                    self.tabs[tab].dirty = true;
+                    self.refresh_properties();
+                }
+            }
+            PeditOp::Multiple(handles, operation) => {
+                let replacements: Vec<_> = handles
+                    .iter()
+                    .filter(|handle| !self.tabs[tab].scene.is_layer_locked(**handle))
+                    .filter_map(|handle| {
+                        let original = self.tabs[tab].scene.session.document.get_entity(*handle)?;
+                        if matches!(operation.as_ref(), PeditOp::ConvertToPolyline) {
+                            convert_to_polyline(original)
+                                .map(|replacement| (*handle, replacement, true))
+                        } else {
+                            let mut replacement = original.clone();
+                            apply_pedit(&mut replacement, operation).then_some((
+                                *handle,
+                                replacement,
+                                false,
+                            ))
+                        }
+                    })
+                    .collect();
+                if replacements.is_empty() {
+                    return Task::none();
+                }
+                self.push_undo_snapshot(tab, "PEDIT");
+                for (handle, replacement, converted) in replacements {
+                    let updated_handle = if converted {
+                        let new_handles =
+                            self.replace_command_entity(tab, handle, vec![replacement]);
+                        if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
+                            if let Some(c) = command.document_feedback_mut() { c.on_entity_replaced(handle, &new_handles) }
+                        }
+                        new_handles.first().copied().unwrap_or(handle)
+                    } else {
+                        if let Some(entity) = self.tabs[tab].scene.session.document.get_entity_mut(handle) {
+                            *entity = replacement;
+                        }
+                        self.tabs[tab].scene.refresh_fill_model(handle);
+                        self.tabs[tab]
+                            .scene
+                            .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+                        handle
+                    };
+                    let updated = self.tabs[tab]
+                        .scene
+                        .session.document
+                        .get_entity(updated_handle)
+                        .cloned();
+                    if let (Some(command), Some(entity)) =
+                        (self.tabs[tab].active_cmd.as_mut(), updated)
+                    {
+                        if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(entity) }
+                    }
+                }
+                if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
+                    if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
+                }
+                self.tabs[tab].dirty = true;
+                self.refresh_properties();
+            }
+            PeditOp::Join(others) => {
+                let joined = {
+                    let scene = &self.tabs[tab].scene;
+                    let candidates: Vec<_> = others
+                        .iter()
+                        .filter(|other| !scene.is_layer_locked(**other))
+                        .filter_map(|other| {
+                            scene.session.document.get_entity(*other).map(|entity| (*other, entity))
+                        })
+                        .collect();
+                    scene.session.document.get_entity(handle).and_then(|source| {
+                        crate::modules::draw::modify::join::join_to_source(source, &candidates)
+                    })
+                };
+                let count = joined.as_ref().map_or(0, |(_, consumed)| consumed.len());
+                if let Some((result, consumed)) = joined {
+                    self.push_undo_snapshot(tab, "PEDIT");
+                    self.tabs[tab].scene.erase_entities(&consumed);
+                    self.tabs[tab].scene.update_entity(result.clone());
+                    if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
+                        if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(result) }
+                        if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
+                    }
+                    self.tabs[tab].dirty = true;
+                    self.refresh_properties();
+                }
+                self.command_line
+                    .push_output(crate::tf!("{count} segments added to polyline").as_ref());
+            }
+            PeditOp::VertexRange { first, last, split } => {
+                let pieces = self.tabs[tab]
+                    .scene
+                    .session.document
+                    .get_entity(handle)
+                    .and_then(|entity| {
+                        crate::modules::draw::modify::pedit::edit_vertex_range(
+                            entity, *first, *last, *split,
+                        )
+                    });
+                if let Some(mut pieces) = pieces {
+                    self.push_undo_snapshot(tab, "PEDIT");
+                    let source = pieces.remove(0);
+                    self.tabs[tab].scene.update_entity(source);
+                    let pieces = pieces
+                        .into_iter()
+                        .map(|mut piece| {
+                            piece.common_mut().handle = Handle::NULL;
+                            piece
+                        })
+                        .collect();
+                    self.tabs[tab].scene.add_entities(pieces);
+                    let updated = self.tabs[tab].scene.session.document.get_entity(handle).cloned();
+                    if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
+                        if let Some(entity) = updated {
+                            if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(entity) }
+                        }
+                        if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
+                    }
+                    self.tabs[tab].dirty = true;
+                    self.refresh_properties();
+                } else {
+                    self.command_line.push_error("PEDIT: invalid vertex range.");
+                }
+            }
+            PeditOp::ConvertToPolyline => {
+                let converted = self.tabs[tab]
+                    .scene
+                    .session.document
+                    .get_entity(handle)
+                    .and_then(convert_to_polyline);
+                match converted {
+                    Some(polyline) => {
+                        return self
+                            .apply_cmd_result(CmdResult::Edit(DocumentEdit::ReplaceEntity(handle, vec![polyline])));
+                    }
+                    None => self
+                        .command_line
+                        .push_error(crate::t!("PEDIT: cannot convert this entity.").as_ref()),
+                }
+            }
+            _ => {
+                self.push_undo_snapshot(tab, "PEDIT");
+                let changed = self.tabs[tab]
+                    .scene
+                    .session.document
+                    .get_entity_mut(handle)
+                    .map(|entity| apply_pedit(entity, &op))
+                    .unwrap_or(false);
+                if changed {
+                    let updated = self.tabs[tab].scene.session.document.get_entity(handle).cloned();
+                    if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
+                        if let Some(entity) = updated {
+                            if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(entity) }
+                        }
+                        if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
+                    }
+                    self.tabs[tab].dirty = true;
+                    self.tabs[tab].scene.refresh_fill_model(handle);
+                    self.tabs[tab]
+                        .scene
+                        .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+                    self.command_line
+                        .push_output(crate::t!("PEDIT: applied.").as_ref());
+                    self.refresh_properties();
+                } else {
+                    self.discard_last_undo_entry(tab);
+                    self.command_line.push_error(
+                        crate::t!("PEDIT: operation not applicable to this entity.").as_ref(),
+                    );
+                }
+            }
+        }
+        if let Some(prompt) = self.tabs[tab]
+            .active_cmd
+            .as_ref()
+            .map(|command| command.prompt())
+        {
+            self.command_line.push_info(&prompt);
+        }
+        Task::none()
+    }
+}
+
+/// The Hatch panel's edits on `hatch`: fill settings, colour, layer and
+/// transparency (annotative and draw order live outside the entity).
+fn apply_hatch_panel_props(
+    hatch: &mut document::entities::Hatch,
+    before: &crate::modules::draw::draw::hatch::HatchSettings,
+    after: &crate::modules::draw::draw::hatch::HatchSettings,
+) {
+    crate::entities::hatch::apply_panel_settings(hatch, before, after);
+    if after.color != before.color {
+        hatch.common.color = after.color.unwrap_or(document::types::Color::ByLayer);
+        hatch.common.color_name = None;
+        hatch.common.color_book_handle = None;
+    }
+    if let Some(name) = after.layer.as_ref().filter(|name| before.layer.as_ref() != Some(*name)) {
+        hatch.common.layer = name.clone();
+    }
+    if after.transparency != before.transparency {
+        hatch.common.transparency = match after.transparency {
+            Some(percent) => document::types::Transparency::from_percent(f64::from(percent) / 100.0),
+            None => document::types::Transparency::ByLayer,
+        };
+    }
+}

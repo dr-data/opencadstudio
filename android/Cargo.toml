@@ -1,0 +1,179 @@
+[package]
+name = "ocs-android"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+# Android only: elsewhere the crate is empty, so workspace builds skip past it.
+[target.'cfg(target_os = "android")'.dependencies]
+OpenCADStudio = { path = ".." }
+iced = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
+rfd_android = { path = "../crates/rfd_android" }
+log = "0.4"
+android_logger = "0.15"
+# Debug builds would read assets from the source tree, which a device lacks.
+rust-embed = { version = "8", features = ["debug-embed"] }
+# iced's winit, with the NativeActivity glue Android needs.
+winit = { git = "https://github.com/iced-rs/winit.git", rev = "05b8ff17a06562f0a10bb46e6eaacbe2a95cb5ed", default-features = false, features = ["android-native-activity"] }
+
+[package.metadata.android]
+package = "org.opencadstudio.app"
+apk_name = "OpenCADStudio"
+build_targets = ["x86_64-linux-android", "aarch64-linux-android"]
+runtime_libs = "runtime_libs"
+resources = "res"
+strip = "strip"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Open CAD Studio"
+icon = "@mipmap/ic_launcher"
+# OcsActivity (java/, added by build-apk.sh): NativeActivity plus the file
+# picker and links.
+has_code = true
+# Below the status bar, and resized above the soft keyboard: a full screen
+# window, or SDK 35's forced edge to edge, gets neither.
+theme = "@android:style/Theme.Black.NoTitleBar"
+
+# The Start page feeds, update checks and plugin downloads: without it every
+# host name lookup fails.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.application.activity]
+name = "org.opencadstudio.app.OcsActivity"
+config_changes = "orientation|screenSize|screenLayout|keyboardHidden|keyboard|density|uiMode"
+orientation = "unspecified"
+exported = true
+# One activity per process: a second one panicked creating winit's event loop
+# again (launched from the home screen after another intent started the app).
+launch_mode = "singleTask"
+
+# App launcher entry (kept explicit alongside the file/share filters below).
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]
+
+# Open with: known DWG/DXF MIME types plus application/octet-stream (WhatsApp,
+# pCloud, and Xiaomi MIUI/HyperOS often label .dwg attachments as octet-stream
+# on content:// URIs whose path carries no extension).
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = [
+    "android.intent.category.DEFAULT",
+    "android.intent.category.BROWSABLE",
+]
+data = [
+    { scheme = "content" },
+    { scheme = "file" },
+    { mime_type = "image/vnd.dwg" },
+    { mime_type = "image/x-dwg" },
+    { mime_type = "application/acad" },
+    { mime_type = "application/x-acad" },
+    { mime_type = "application/autocad_dwg" },
+    { mime_type = "application/dwg" },
+    { mime_type = "application/x-dwg" },
+    { mime_type = "application/x-autocad" },
+    { mime_type = "drawing/x-dwg" },
+    { mime_type = "image/vnd.dxf" },
+    { mime_type = "image/x-dxf" },
+    { mime_type = "application/dxf" },
+    { mime_type = "application/x-dxf" },
+    { mime_type = "application/octet-stream" },
+]
+
+# Open with: match .dwg/.dxf/.dwt by extension when the sender uses */* MIME.
+# Repeated dot segments work around Android's non-backtracking PATTERN_SIMPLE_GLOB.
+# Double backslashes survive aapt's XML escape pass so PatternMatcher sees `\.`.
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = [
+    "android.intent.category.DEFAULT",
+    "android.intent.category.BROWSABLE",
+]
+data = [
+    { scheme = "content" },
+    { scheme = "file" },
+    { host = "*" },
+    { mime_type = "*/*" },
+    { path_pattern = '.*\\.dwg' },
+    { path_pattern = '.*\\..*\\.dwg' },
+    { path_pattern = '.*\\..*\\..*\\.dwg' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.dwg' },
+    { path_pattern = '.*\\.DWG' },
+    { path_pattern = '.*\\..*\\.DWG' },
+    { path_pattern = '.*\\..*\\..*\\.DWG' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.DWG' },
+    { path_pattern = '.*\\.dxf' },
+    { path_pattern = '.*\\..*\\.dxf' },
+    { path_pattern = '.*\\..*\\..*\\.dxf' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.dxf' },
+    { path_pattern = '.*\\.DXF' },
+    { path_pattern = '.*\\..*\\.DXF' },
+    { path_pattern = '.*\\..*\\..*\\.DXF' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.DXF' },
+    { path_pattern = '.*\\.dwt' },
+    { path_pattern = '.*\\..*\\.dwt' },
+    { path_pattern = '.*\\..*\\..*\\.dwt' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.dwt' },
+    { path_pattern = '.*\\.DWT' },
+    { path_pattern = '.*\\..*\\.DWT' },
+    { path_pattern = '.*\\..*\\..*\\.DWT' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.DWT' },
+]
+
+# Open with: match .dwg/.dxf/.dwt by extension when no MIME type is supplied.
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = [
+    "android.intent.category.DEFAULT",
+    "android.intent.category.BROWSABLE",
+]
+data = [
+    { scheme = "content" },
+    { scheme = "file" },
+    { host = "*" },
+    { path_pattern = '.*\\.dwg' },
+    { path_pattern = '.*\\..*\\.dwg' },
+    { path_pattern = '.*\\..*\\..*\\.dwg' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.dwg' },
+    { path_pattern = '.*\\.DWG' },
+    { path_pattern = '.*\\..*\\.DWG' },
+    { path_pattern = '.*\\..*\\..*\\.DWG' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.DWG' },
+    { path_pattern = '.*\\.dxf' },
+    { path_pattern = '.*\\..*\\.dxf' },
+    { path_pattern = '.*\\..*\\..*\\.dxf' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.dxf' },
+    { path_pattern = '.*\\.DXF' },
+    { path_pattern = '.*\\..*\\.DXF' },
+    { path_pattern = '.*\\..*\\..*\\.DXF' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.DXF' },
+    { path_pattern = '.*\\.dwt' },
+    { path_pattern = '.*\\..*\\.dwt' },
+    { path_pattern = '.*\\..*\\..*\\.dwt' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.dwt' },
+    { path_pattern = '.*\\.DWT' },
+    { path_pattern = '.*\\..*\\.DWT' },
+    { path_pattern = '.*\\..*\\..*\\.DWT' },
+    { path_pattern = '.*\\..*\\..*\\..*\\.DWT' },
+]
+
+# Share sheet: accept files shared from pCloud, WhatsApp, Drive, file managers, etc.
+[[package.metadata.android.application.activity.intent_filter]]
+actions = [
+    "android.intent.action.SEND",
+    "android.intent.action.SEND_MULTIPLE",
+]
+categories = ["android.intent.category.DEFAULT"]
+data = [{ mime_type = "*/*" }]

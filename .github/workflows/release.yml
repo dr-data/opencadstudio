@@ -3,33 +3,127 @@ name: Release
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+      target:
+        default: all
+        type: string
+    secrets:
+      SNAPCRAFT_STORE_CREDENTIALS:
+        required: false
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_CLIENT_SECRET:
+        required: false
+      AZURE_ENDPOINT:
+        required: false
+      AZURE_TRUSTED_SIGNING_ACCOUNT_NAME:
+        required: false
+      AZURE_CERTIFICATE_PROFILE_NAME:
+        required: false
+      WINDOWS_PFX_BASE64:
+        required: false
+      WINDOWS_PFX_PASSWORD:
+        required: false
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
   workflow_dispatch:
+    inputs:
+      target:
+        description: Build target
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - snap
+          - macos
+          - windows
+          - android
+      # Rebuild an already-published release from the commit its tag points at.
+      tag:
+        description: Existing release tag to rebuild (optional)
+        default: ''
+        type: string
+      commit:
+        description: Commit on top of the tag to build instead of the tag (optional)
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  # Mirrors .cargo/config.toml so rebuilding a commit that predates the bump
+  # still gives rustc 1.99 enough stack.
+  RUST_MIN_STACK: "67108864"
 
 jobs:
   build-appimage:
-    runs-on: ubuntu-22.04
+    # `macos`, `windows` and `android` rebuild only that platform of an
+    # existing release.
+    if: inputs.target != 'macos' && inputs.target != 'windows' && inputs.target != 'android'
+    # x86_64 and ARM64 each build natively; the x86_64 payload also feeds
+    # the snap.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            linuxdeploy_sha256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            linuxdeploy_sha256: 620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit || inputs.tag || github.sha }}
+          # Full history so build.rs can measure the distance from the
+          # release tag; a shallow clone would label the build `+g<hash>`.
+          fetch-depth: 0
+
+      - name: Validate package versions
+        id: version
+        shell: bash
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            git merge-base --is-ancestor "$RELEASE_TAG" HEAD
+          fi
+          python3 scripts/release.py versions --tag "$RELEASE_TAG"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
 
       - name: Install dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype6-dev \
-            librsvg2-bin fuse libfuse2
+            librsvg2-bin imagemagick fuse libfuse2 zsync
 
       - name: Build
-        env:
-          OCS_PATREON_TOKEN: ${{ secrets.OCS_PATREON_TOKEN }}
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Prepare AppDir
         run: |
@@ -38,57 +132,223 @@ jobs:
           mkdir -p AppDir/usr/share/icons/hicolor/256x256/apps
           mkdir -p AppDir/usr/share/metainfo
           cp target/release/OpenCADStudio AppDir/usr/bin/OpenCADStudio
+          if [ -d plugins/opencad-lisp-and-ide ]; then
+            bash plugins/opencad-lisp-and-ide/tools/stage-bundled.sh \
+              "AppDir/usr/bin/plugins/opencad.lisp_and_ide"
+          fi
           cp packaging/OpenCADStudio.desktop AppDir/usr/share/applications/io.github.HakanSeven12.OpenCadStudio.desktop
           cp packaging/io.github.HakanSeven12.OpenCadStudio.metainfo.xml AppDir/usr/share/metainfo/
-          rsvg-convert -w 256 -h 256 assets/logo.svg \
-            -o AppDir/usr/share/icons/hicolor/256x256/apps/io.github.HakanSeven12.OpenCadStudio.png
+          convert assets/app-icon.png -resize 256x256 \
+            AppDir/usr/share/icons/hicolor/256x256/apps/io.github.HakanSeven12.OpenCadStudio.png
 
+      - name: Pack shared Linux payload
+        if: matrix.arch == 'x86_64'
+        run: tar -C AppDir -czf linux-payload.tar.gz usr
+
+      - name: Upload shared Linux payload
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-payload
+          path: linux-payload.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      # A fixed release checked against its digest: the `continuous` asset is
+      # replaced in place, so what it packs could change without a commit here.
       - name: Download linuxdeploy
+        env:
+          ARCH: ${{ matrix.arch }}
+          LINUXDEPLOY_SHA256: ${{ matrix.linuxdeploy_sha256 }}
         run: |
-          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          chmod +x linuxdeploy-x86_64.AppImage
+          wget -q "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-${ARCH}.AppImage"
+          echo "${LINUXDEPLOY_SHA256}  linuxdeploy-${ARCH}.AppImage" | sha256sum -c -
+          chmod +x "linuxdeploy-${ARCH}.AppImage"
 
+      # The AppImage carries update information so AppImageUpdate and
+      # similar tools can delta-update it from the matching .zsync file.
+      # The .zsync records the AppImage's file name, so it is built under
+      # the name it is uploaded as.
       - name: Build AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
+          ARCH: ${{ matrix.arch }}
         run: |
-          ./linuxdeploy-x86_64.AppImage \
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          ASSET="OpenCADStudio-${RELEASE_TAG:-dev}-linux-${ARCH}.AppImage"
+          UPDATE_INFO="gh-releases-zsync|${GITHUB_REPOSITORY_OWNER}|${REPO_NAME}|latest|OpenCADStudio-*-linux-${ARCH}.AppImage.zsync"
+          export OUTPUT="$ASSET" LDAI_OUTPUT="$ASSET"
+          export UPDATE_INFORMATION="$UPDATE_INFO" LDAI_UPDATE_INFORMATION="$UPDATE_INFO"
+          ./linuxdeploy-"${ARCH}".AppImage \
             --appdir AppDir \
             --desktop-file AppDir/usr/share/applications/io.github.HakanSeven12.OpenCadStudio.desktop \
             --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/io.github.HakanSeven12.OpenCadStudio.png \
             --output appimage
-          mv Open*CAD*Studio*.AppImage OpenCADStudio.AppImage
+          test -f "$ASSET"
+          test -f "$ASSET.zsync" || echo "::warning::no $ASSET.zsync produced"
 
       - name: Upload AppImage to release
-        if: github.event_name == 'release'
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ASSET="OpenCADStudio-${RELEASE_TAG}-linux-${ARCH}.AppImage"
+          FILES=("$ASSET")
+          [ -f "$ASSET.zsync" ] && FILES+=("$ASSET.zsync")
+          gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+      # The plugin wire schema this host writes: the update notice of older
+      # installs reads it to name the add-ons the new version will not load.
+      - name: Upload plugin compatibility info
+        if: env.RELEASE_TAG != '' && matrix.arch == 'x86_64'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ASSET=OpenCADStudio-${{ github.ref_name }}-linux-x86_64.AppImage
-          mv OpenCADStudio.AppImage "$ASSET"
-          gh release upload ${{ github.ref_name }} "$ASSET" --clobber --repo ${{ github.repository }}
+          # Ask cargo where the build script wrote it: the build directory's
+          # layout changes between cargo versions. The build above is fresh,
+          # so this compiles nothing.
+          OUT_DIR=$(cargo build --locked --release --message-format=json \
+            | jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("ocs_plugin_api"))) | .out_dir' \
+            | head -1)
+          INFO="$OUT_DIR/version_info.json"
+          test -f "$INFO"
+          ASSET="OpenCADStudio-${RELEASE_TAG}-plugin-compat.json"
+          cp "$INFO" "$ASSET"
+          gh release upload "$RELEASE_TAG" "$ASSET" --clobber --repo "$GITHUB_REPOSITORY"
 
-  build-windows:
-    runs-on: windows-latest
+  build-snap:
+    needs: build-appimage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    concurrency:
+      group: snap
+      cancel-in-progress: false
     permissions:
+      actions: read
       contents: write
+    env:
+      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit || inputs.tag || github.sha }}
+          # Full history so build.rs can measure the distance from the
+          # release tag; a shallow clone would label the build `+g<hash>`.
+          fetch-depth: 0
+
+      - name: Validate package versions
+        id: version
+        shell: bash
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            git merge-base --is-ancestor "$RELEASE_TAG" HEAD
+          fi
+          python3 scripts/release.py versions --tag "$RELEASE_TAG"
+
+      - name: Download shared Linux payload
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-payload
+          path: .
+
+      - name: Set package version
+        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sed -i "s/^version: .*/version: '$VERSION'/" snap/snapcraft.yaml
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build snap
+        id: snapcraft
+        uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1
+
+      - name: Normalize snap package name
+        id: snap_package
+        env:
+          SNAP: ${{ steps.snapcraft.outputs.snap }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          PACKAGE="OpenCADStudio-v${VERSION}-linux-x86_64.snap"
+          mv "$SNAP" "$PACKAGE"
+          echo "snap=$PACKAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload snap to release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAP: ${{ steps.snap_package.outputs.snap }}
+        run: gh release upload "$RELEASE_TAG" "$SNAP" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload snap as workflow artifact
+        if: env.RELEASE_TAG == ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OpenCADStudio-v${{ steps.package.outputs.version }}-linux-x86_64-snap
+          path: ${{ steps.snap_package.outputs.snap }}
+          if-no-files-found: error
+
+      - name: Publish snap to edge
+        if: env.RELEASE_TAG != '' && env.SNAPCRAFT_STORE_CREDENTIALS != ''
+        uses: snapcore/action-publish@214b86e5ca036ead1668c79afb81e550e6c54d40 # v1
+        with:
+          snap: ${{ steps.snap_package.outputs.snap }}
+          release: edge
+
+  build-windows:
+    if: (github.event_name == 'release' || inputs.tag != '' || inputs.target == 'all') && inputs.target != 'macos' && inputs.target != 'android' && inputs.target != 'snap'
+    # ARM64 is cross-built on the x64 runner, which carries the MSVC ARM64
+    # tools, clang and WiX.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-pc-windows-msvc
+            wix_arch: x64
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            wix_arch: arm64
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    # Step-level `if:` cannot read the `secrets` context, so the signing
+    # waterfall is driven by these boolean mirrors of the credential secrets.
+    env:
+      AZURE_SIGNING_CONFIGURED: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME != '' }}
+      PFX_CONFIGURED: ${{ secrets.WINDOWS_PFX_BASE64 != '' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit || inputs.tag || github.sha }}
+          # Full history so build.rs can measure the distance from the
+          # release tag; a shallow clone would label the build `+g<hash>`.
+          fetch-depth: 0
+
+      - name: Validate package versions
+        id: version
+        shell: bash
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            git merge-base --is-ancestor "$RELEASE_TAG" HEAD
+          fi
+          python3 scripts/release.py versions --tag "$RELEASE_TAG"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
 
-      - name: Convert SVG icon to ICO
+      - name: Convert the app icon to ICO
         shell: pwsh
         run: |
-          # ImageMagick is pre-installed on windows-latest. The
-          # auto-resize generates every size Explorer / Add-Remove
-          # Programs / the Start Menu shortcut may request from a
-          # single source SVG. Must run BEFORE the build so build.rs
-          # can embed the icon into the .exe (issue #107).
-          magick assets/logo.svg `
+          magick assets/app-icon.png `
             -define icon:auto-resize=16,24,32,48,64,128,256 `
             packaging/windows/AppIcon.ico
 
@@ -96,29 +356,39 @@ jobs:
         shell: pwsh
         run: |
           # DWG/DXF Explorer file icons, from the single-source mimetype SVGs.
-          magick assets/mimetypes/image-vnd.dwg.svg `
+          # The SVGs are 48x48; rasterize them at 16x that (-density) before
+          # auto-resize, otherwise the 64..256 sizes are upscaled from 48px
+          # and look blurry in Explorer.
+          magick -background none -density 1536 assets/mimetypes/image-vnd.dwg.svg `
             -define icon:auto-resize=16,24,32,48,64,128,256 `
             packaging/windows/dwg.ico
-          magick assets/mimetypes/image-vnd.dxf.svg `
+          magick -background none -density 1536 assets/mimetypes/image-vnd.dxf.svg `
             -define icon:auto-resize=16,24,32,48,64,128,256 `
             packaging/windows/dxf.ico
 
       - name: Build
+        shell: bash
         env:
-          OCS_PATREON_TOKEN: ${{ secrets.OCS_PATREON_TOKEN }}
+          TARGET: ${{ matrix.target }}
         run: |
-          cargo build --release
-          # The MSI bundles the DWG thumbnail provider DLL. That cdylib is a
-          # workspace member, not an app dependency, so a plain `cargo build`
-          # never produces it — build the crate as an explicit target.
-          cargo build --release -p dwg-thumbnailer-win
+          cargo build --locked --release --target "$TARGET"
+          cargo build --locked --release --target "$TARGET" -p dwg-thumbnailer-win
+          # Later steps read the build from the host layout.
+          mkdir -p target/release
+          cp "target/$TARGET/release/OpenCADStudio.exe" target/release/
+          cp "target/$TARGET/release/dwg_thumbnailer_win.dll" target/release/
+          if [ -d plugins/opencad-lisp-and-ide ]; then
+            bash plugins/opencad-lisp-and-ide/tools/stage-bundled.sh \
+              "target/release/plugins/opencad.lisp_and_ide" \
+              --target "$TARGET"
+          fi
 
+      # Forks do not inherit repository secrets, so every signing step is
+      # gated on its credentials being present and the pipeline falls through:
+      # Azure Trusted Signing (upstream setup) -> PFX certificate -> unsigned.
       - name: Sign executable (Azure Trusted Signing)
-        # Sign the bare .exe *before* the MSI is built so the copy packed
-        # into the installer carries the signature too. AZURE_CLIENT_SECRET
-        # authenticates the App Registration; the remaining AZURE_* secrets
-        # select the Trusted Signing account / certificate profile.
-        uses: azure/artifact-signing-action@v2
+        if: env.AZURE_SIGNING_CONFIGURED == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -131,25 +401,105 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
-      - name: Build MSI installer
+      - name: Sign thumbnailer DLL (Azure Trusted Signing)
+        if: env.AZURE_SIGNING_CONFIGURED == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.AZURE_CERTIFICATE_PROFILE_NAME }}
+          files: ${{ github.workspace }}\target\release\dwg_thumbnailer_win.dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign bundled LISP plugin DLL (Azure Trusted Signing)
+        if: env.AZURE_SIGNING_CONFIGURED == 'true' && hashFiles('target/release/plugins/opencad.lisp_and_ide/opencad.lisp_and_ide.dll') != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.AZURE_CERTIFICATE_PROFILE_NAME }}
+          files: ${{ github.workspace }}\target\release\plugins\opencad.lisp_and_ide\opencad.lisp_and_ide.dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign bundled OCIDE executable (Azure Trusted Signing)
+        if: env.AZURE_SIGNING_CONFIGURED == 'true' && hashFiles('target/release/plugins/opencad.lisp_and_ide/opencad_lisp_ide.exe') != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.AZURE_CERTIFICATE_PROFILE_NAME }}
+          files: ${{ github.workspace }}\target\release\plugins\opencad.lisp_and_ide\opencad_lisp_ide.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Import signing certificate (PFX fallback)
+        if: env.AZURE_SIGNING_CONFIGURED != 'true' && env.PFX_CONFIGURED == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "signing.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+          "Imported signing certificate to $pfxPath"
+
+      - name: Sign executable and thumbnailer DLL (certificate)
+        if: env.AZURE_SIGNING_CONFIGURED != 'true' && env.PFX_CONFIGURED == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.DirectoryName -match 'x64' } |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found in the Windows SDK" }
+          $filesToSign = @("target\release\OpenCADStudio.exe", "target\release\dwg_thumbnailer_win.dll")
+          foreach ($bundled in @(
+            "target\release\plugins\opencad.lisp_and_ide\opencad.lisp_and_ide.dll",
+            "target\release\plugins\opencad.lisp_and_ide\opencad_lisp_ide.exe"
+          )) {
+            if (Test-Path $bundled) { $filesToSign += $bundled }
+          }
+          foreach ($file in $filesToSign) {
+            & $signtool sign /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 `
+              /f (Join-Path $env:RUNNER_TEMP "signing.pfx") /p $env:WINDOWS_PFX_PASSWORD `
+              (Resolve-Path $file).Path
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file" }
+          }
+
+      - name: Note unsigned executable
+        if: env.AZURE_SIGNING_CONFIGURED != 'true' && env.PFX_CONFIGURED != 'true'
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}" -replace '^v', ''
-          # workflow_dispatch runs use the branch name as ref_name, which
-          # is not a valid MSI ProductVersion — fall back to 0.0.0 so test
-          # builds still produce an installer.
-          if ($version -notmatch '^\d+(\.\d+){0,3}$') { $version = "0.0.0" }
-          # WiX Toolset 3.x is pre-installed on windows-latest; $env:WIX
-          # points to the install root. candle compiles .wxs → .wixobj
-          # and light links it into the final .msi.
+          "No signing credentials configured - add the Azure Trusted Signing secrets or WINDOWS_PFX_BASE64/WINDOWS_PFX_PASSWORD to sign. Building UNSIGNED." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Build MSI installer
+        shell: pwsh
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          MSI_VERSION: ${{ steps.version.outputs.msi }}
+          WIX_ARCH: ${{ matrix.wix_arch }}
+        run: |
+          # The package template comes from this workflow's commit, so an
+          # older tag rebuilt here gets the ARM64-capable one.
+          git fetch --no-tags --depth=1 origin $env:WORKFLOW_SHA
+          git show FETCH_HEAD:packaging/windows/main.wxs | Set-Content -Encoding utf8 packaging/windows/main.wxs
+          $version = $env:MSI_VERSION
           $candle = Join-Path $env:WIX "bin\candle.exe"
           $light  = Join-Path $env:WIX "bin\light.exe"
-          # Resolve to absolute paths and pass each `-d<name>=<value>`
-          # as one quoted argument. PowerShell's native-command argument
-          # passing strips unquoted `-d…=…` strings on the `=` sign,
-          # which would otherwise hand candle an empty Source variable
-          # and `target\release\OpenCADStudio.exe` as a stray input
-          # filename.
           $exePath  = (Resolve-Path target\release\OpenCADStudio.exe).Path
           $iconPath = (Resolve-Path packaging\windows\AppIcon.ico).Path
           # GPL-3 license RTF shown on the installer's EULA page.
@@ -157,28 +507,38 @@ jobs:
           # main.wxs holds the package/feature; ui.wxs holds the installer UI
           # and finish-screen launch checkbox. Both compile together.
           $mainWxs  = (Resolve-Path packaging\windows\main.wxs).Path
+          $dllPath  = (Resolve-Path target\release\dwg_thumbnailer_win.dll).Path
           $uiWxs     = (Resolve-Path packaging\windows\ui.wxs).Path
           # candle writes one .wixobj per source into this directory (the
           # trailing slash tells it -out is a folder, not a single file).
           $objDir   = Join-Path $PWD "packaging\windows\"
           $msiPath  = Join-Path $PWD "OpenCADStudio.msi"
-          & $candle -arch x64 `
-            "-dVersion=$version" `
-            "-dSource=$exePath" `
-            "-dIcon=$iconPath" `
-            "-dLicense=$licensePath" `
-            $mainWxs $uiWxs `
-            -out $objDir
+          $candleArgs = @(
+            "-arch", $env:WIX_ARCH,
+            "-dVersion=$version",
+            "-dSource=$exePath",
+            "-dThumbDll=$dllPath",
+            "-dIcon=$iconPath",
+            "-dLicense=$licensePath"
+          )
+          $lispPluginStage = "target\release\plugins\opencad.lisp_and_ide"
+          if (Test-Path $lispPluginStage) {
+            $lispPluginPath = (Resolve-Path $lispPluginStage).Path
+            $candleArgs += "-dLispPluginDir=$lispPluginPath"
+          }
+          $candleArgs += @($mainWxs, $uiWxs, "-out", $objDir)
+          & $candle @candleArgs
           if ($LASTEXITCODE -ne 0) { throw "candle failed" }
           $mainObj = Join-Path $objDir "main.wixobj"
           $uiObj   = Join-Path $objDir "ui.wixobj"
-          & $light $mainObj $uiObj -ext WixUIExtension -out $msiPath
+          & $light $mainObj $uiObj -ext WixUIExtension -cultures:en-us -loc packaging/windows/strings.en-US.wxl -out $msiPath
           if ($LASTEXITCODE -ne 0) { throw "light failed" }
 
       - name: Sign MSI installer (Azure Trusted Signing)
-        # The installer itself must be signed separately — light produces a
+        # The installer itself must be signed separately - light produces a
         # fresh, unsigned .msi even though the .exe inside is already signed.
-        uses: azure/artifact-signing-action@v2
+        if: env.AZURE_SIGNING_CONFIGURED == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -191,38 +551,92 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      - name: Sign MSI installer (certificate)
+        if: env.AZURE_SIGNING_CONFIGURED != 'true' && env.PFX_CONFIGURED == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.DirectoryName -match 'x64' } |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found in the Windows SDK" }
+          & $signtool sign /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 `
+            /f (Join-Path $env:RUNNER_TEMP "signing.pfx") /p $env:WINDOWS_PFX_PASSWORD `
+            (Resolve-Path OpenCADStudio.msi).Path
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed for the MSI" }
+
+      - name: Note unsigned MSI
+        if: env.AZURE_SIGNING_CONFIGURED != 'true' && env.PFX_CONFIGURED != 'true'
+        shell: pwsh
+        run: |
+          "MSI left unsigned - no signing credentials configured." >> $env:GITHUB_STEP_SUMMARY
+
       - name: Upload artifacts to release
-        if: github.event_name == 'release'
+        if: env.RELEASE_TAG != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          # Ship both the bare .exe (portable, no install) and the
-          # .msi (installer with Start Menu shortcut + .dwg / .dxf
-          # file association). The `-portable` / `-installer` suffix
-          # makes the distinction obvious on the release page.
-          $exe = "OpenCADStudio-$tag-windows-x86_64-portable.exe"
-          $msi = "OpenCADStudio-$tag-windows-x86_64-installer.msi"
+          $tag = $env:RELEASE_TAG
+          $arch = $env:ARCH
+          $exe = "OpenCADStudio-$tag-windows-$arch-portable.exe"
+          $msi = "OpenCADStudio-$tag-windows-$arch-installer.msi"
+          $files = @($exe, $msi)
+          # The portable exe with its plugins folder beside it, for OpenCAD
+          # LISP without an installation. Same signed files as in the MSI.
+          if (Test-Path target\release\plugins\opencad.lisp_and_ide\plugin.toml) {
+            $zip = "OpenCADStudio-$tag-windows-$arch-portable-lisp.zip"
+            Compress-Archive -LiteralPath target\release\OpenCADStudio.exe, target\release\plugins -DestinationPath $zip
+            $files += $zip
+          }
           Move-Item target\release\OpenCADStudio.exe $exe
           Move-Item OpenCADStudio.msi $msi
-          gh release upload $tag `
-            $exe $msi `
-            --clobber --repo ${{ github.repository }}
+          gh release upload $tag @files --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw "upload failed" }
 
   build-macos:
-    runs-on: macos-14    # Apple Silicon (arm64) only
+    if: (github.event_name == 'release' || inputs.tag != '' || inputs.target == 'all' || inputs.target == 'macos') && inputs.target != 'windows' && inputs.target != 'android' && inputs.target != 'snap'
+    # Both builds run on the Apple Silicon runner; Intel is cross-built and
+    # checked under Rosetta.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            swift: arm64-apple-macos11
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            swift: x86_64-apple-macos11
+    runs-on: macos-15
     permissions:
       contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit || inputs.tag || github.sha }}
+          # Full history so build.rs can measure the distance from the
+          # release tag; a shallow clone would label the build `+g<hash>`.
+          fetch-depth: 0
+
+      - name: Validate package versions
+        id: version
+        shell: bash
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            git merge-base --is-ancestor "$RELEASE_TAG" HEAD
+          fi
+          python3 scripts/release.py versions --tag "$RELEASE_TAG"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          targets: aarch64-apple-darwin
+          toolchain: stable
+          targets: ${{ matrix.target }}
 
       - name: Install librsvg (for rsvg-convert)
         env:
@@ -231,20 +645,20 @@ jobs:
 
       - name: Build
         env:
-          OCS_PATREON_TOKEN: ${{ secrets.OCS_PATREON_TOKEN }}
+          TARGET: ${{ matrix.target }}
         run: |
-          cargo build --release --target aarch64-apple-darwin
-          # The QuickLook extension links libdwg_thumbnailer.a. The staticlib
-          # crate-type is only emitted when the crate is built as a target (as a
-          # plain dependency cargo produces just the rlib), so build it here.
-          cargo build --release --target aarch64-apple-darwin -p dwg-thumbnailer
+          cargo build --locked --release --target "$TARGET"
+          cargo build --locked --release --target "$TARGET" -p dwg-thumbnailer
+          # The launcher shim is the .app's actual CFBundleExecutable (#1039)
+          # — see src/bin/ocs_launcher.rs for why.
+          cargo build --locked --release --target "$TARGET" --bin ocs_launcher
 
-      - name: Build .icns from SVG
+      - name: Build macOS app .icns
         run: |
           mkdir -p OpenCADStudio.iconset
           # Render all the sizes Apple expects in an .icns.
           for SIZE in 16 32 64 128 256 512 1024; do
-            rsvg-convert -w $SIZE -h $SIZE assets/logo.svg -o OpenCADStudio.iconset/icon_${SIZE}x${SIZE}.png
+            sips -z "$SIZE" "$SIZE" assets/app-icon.png --out "OpenCADStudio.iconset/icon_${SIZE}x${SIZE}.png" >/dev/null
           done
           # @2x retina variants (half-size base name)
           for BASE in 16 32 128 256 512; do
@@ -271,25 +685,22 @@ jobs:
           done
 
       - name: Build DWG QuickLook thumbnail extension (.appex)
+        env:
+          VERSION: ${{ steps.version.outputs.cargo }}
+          SWIFT_TARGET: ${{ matrix.swift }}
+          TARGET: ${{ matrix.target }}
         run: |
-          # A QuickLook thumbnail App Extension, built without an Xcode project:
-          # swiftc compiles the provider, links the Rust core static lib (its C
-          # ABI) + the system frameworks, and we hand-assemble the .appex bundle.
-          # `cargo build` already produced libdwg_thumbnailer.a (workspace member,
-          # crate-type staticlib). The whole app is ad-hoc signed below, which
-          # deep-signs the embedded extension too.
           set -e
-          VERSION="${{ github.ref_name }}"; VERSION="${VERSION#v}"; [ -z "$VERSION" ] && VERSION="0.0.0"
           EXT=DWGThumbnail.appex
           rm -rf "$EXT"; mkdir -p "$EXT/Contents/MacOS"
           swiftc \
             -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
-            -target arm64-apple-macos11 \
+            -target "$SWIFT_TARGET" \
             -O -parse-as-library -application-extension \
             -module-name DWGThumbnail \
             -import-objc-header crates/dwg-thumbnailer/macos/dwg_thumbnailer.h \
             crates/dwg-thumbnailer/macos/ThumbnailProvider.swift \
-            -L target/aarch64-apple-darwin/release -ldwg_thumbnailer \
+            -L "target/$TARGET/release" -ldwg_thumbnailer \
             -framework QuickLookThumbnailing -framework CoreGraphics \
             -framework ImageIO -framework Foundation -framework Security \
             -framework SystemConfiguration -liconv \
@@ -298,45 +709,101 @@ jobs:
           sed "s/__VERSION__/$VERSION/g" crates/dwg-thumbnailer/macos/Info.plist > "$EXT/Contents/Info.plist"
 
       - name: Assemble .app bundle
+        env:
+          TARGET: ${{ matrix.target }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          VERSION: ${{ steps.version.outputs.cargo }}
         run: |
           APP=OpenCADStudio.app
           rm -rf "$APP"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/PlugIns"
-          cp target/aarch64-apple-darwin/release/OpenCADStudio "$APP/Contents/MacOS/OpenCADStudio"
-          chmod +x "$APP/Contents/MacOS/OpenCADStudio"
+          # Finder opens the launcher, which relays files to the sibling GUI.
+          cp "target/$TARGET/release/ocs_launcher" "$APP/Contents/MacOS/OpenCADStudio"
+          cp "target/$TARGET/release/OpenCADStudio" "$APP/Contents/MacOS/OpenCADStudio-App"
+          chmod +x "$APP/Contents/MacOS/OpenCADStudio" "$APP/Contents/MacOS/OpenCADStudio-App"
           cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
           cp DWG.icns DXF.icns "$APP/Contents/Resources/"
+          # First-party Python scripting plugin. It remains out of process and
+          # uses the same API/toolchain as this host build. Its own lock file
+          # has to name the codec the plugin API pins, and a codec bump that
+          # forgot it failed the --locked build (v2026.42); follow the pin
+          # here, which also lets an older tag be rebuilt.
+          cargo update -p acadrust --manifest-path plugins/opencad-python/Cargo.toml
+          # Stage with this workflow's own copy of the staging script: a
+          # rebuilt older tag may carry one that no longer reads its lock
+          # (v2026.42 looked for the codec under its pre-rename name).
+          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          git show FETCH_HEAD:plugins/opencad-python/tools/stage-bundled.sh \
+            > plugins/opencad-python/tools/stage-bundled.sh
+          bash plugins/opencad-python/tools/stage-bundled.sh \
+            "$APP/Contents/Resources/plugins/opencad.python" \
+            --target "$TARGET"
+          # First-party OpenCAD LISP & IDE plugin (lean cdylib + OCIDE GUI).
+          if [ -d plugins/opencad-lisp-and-ide ]; then
+            bash plugins/opencad-lisp-and-ide/tools/stage-bundled.sh \
+              "$APP/Contents/Resources/plugins/opencad.lisp_and_ide" \
+              --target "$TARGET"
+          fi
           # QuickLook thumbnail extension.
           cp -R DWGThumbnail.appex "$APP/Contents/PlugIns/"
           # Substitute version into Info.plist.
-          VERSION="${{ github.ref_name }}"
-          VERSION="${VERSION#v}"
-          [ -z "$VERSION" ] && VERSION="0.0.0"
           sed "s/__VERSION__/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 
       - name: Ad-hoc code-sign the bundle
         run: |
-          # No paid Apple Developer ID is available, so the app cannot be
-          # notarised. An *ad-hoc* signature (identity "-") at least gives the
-          # bundle a valid self-signature: this avoids the harshest Gatekeeper
-          # verdict ("app is damaged, Move to Trash") on a quarantined download
-          # and is mandatory anyway for arm64 binaries to execute. Sign the
-          # whole bundle deeply, then verify.
-          codesign --force --deep --sign - --timestamp=none OpenCADStudio.app
-          codesign --verify --strict --verbose=2 OpenCADStudio.app
+          codesign --force --sign - --timestamp=none OpenCADStudio.app/Contents/MacOS/OpenCADStudio-App
+          codesign --force --sign - --timestamp=none OpenCADStudio.app/Contents/Resources/plugins/opencad.python/libopencad_python.dylib
+          if [ -d OpenCADStudio.app/Contents/Resources/plugins/opencad.lisp_and_ide ]; then
+            codesign --force --sign - --timestamp=none OpenCADStudio.app/Contents/Resources/plugins/opencad.lisp_and_ide/opencad.lisp_and_ide.dylib
+            codesign --force --sign - --timestamp=none OpenCADStudio.app/Contents/Resources/plugins/opencad.lisp_and_ide/opencad_lisp_ide
+          fi
+          codesign --force --sign - --timestamp=none \
+            --entitlements crates/dwg-thumbnailer/macos/entitlements.plist \
+            OpenCADStudio.app/Contents/PlugIns/DWGThumbnail.appex
+          codesign --force --sign - --timestamp=none OpenCADStudio.app
+          codesign --verify --deep --strict --verbose=2 OpenCADStudio.app
+          # --xml keeps newer codesign builds from prefixing text headers,
+          # which made the entitlements parse fail with InvalidFileException.
+          codesign -d --entitlements - --xml OpenCADStudio.app/Contents/PlugIns/DWGThumbnail.appex \
+            | python3 -c 'import io, plistlib, sys; ent = plistlib.load(io.BytesIO(sys.stdin.buffer.read())); print("entitlements:", ent); assert ent.get("com.apple.security.app-sandbox") is True'
 
+      # The check script comes from the workflow's own commit, so rebuilding
+      # an older tag runs today's check rather than the one it shipped with.
+      - name: Checkout check scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: ci-scripts
+          sparse-checkout: docs/automation
+
+      # Exercise CFBundleExecutable, not just the inner application: the
+      # Finder launcher must preserve --mcp and the client's stdio pipes.
+      - name: Install Rosetta for the Intel build's checks
+        if: matrix.arch == 'x86_64'
+        run: softwareupdate --install-rosetta --agree-to-license || true
+
+      - name: Verify packaged MCP handshake
+        timeout-minutes: 5
+        env:
+          # Rosetta translates the Intel build on its first start, which
+          # takes far longer than a native start.
+          OCS_HANDSHAKE_TIMEOUT: ${{ matrix.arch == 'x86_64' && '180' || '10' }}
+        run: python3 ci-scripts/docs/automation/mcp_handshake.py OpenCADStudio.app/Contents/MacOS/OpenCADStudio
+
+      # Stage the app beside an /Applications symlink so the mounted image
+      # offers drag-to-install (#769), matching packaging/build_macos_signed.sh.
       - name: Create .dmg
         run: |
-          # hdiutil intermittently fails with "Resource busy" on the hosted
-          # runner (a stale mount or background indexer holding the image).
-          # Detach any leftover volume and retry a few times before giving up.
+          rm -rf dmg-staging
+          mkdir dmg-staging
+          cp -R OpenCADStudio.app dmg-staging/
+          ln -s /Applications dmg-staging/Applications
           set +e
           for attempt in 1 2 3 4 5; do
             hdiutil detach "/Volumes/Open CAD Studio" >/dev/null 2>&1 || true
             rm -f OpenCADStudio.dmg
             hdiutil create \
               -volname "Open CAD Studio" \
-              -srcfolder OpenCADStudio.app \
+              -srcfolder dmg-staging \
               -ov -format UDZO \
               OpenCADStudio.dmg && break
             echo "hdiutil create failed (attempt $attempt) — retrying in 5s"
@@ -344,31 +811,145 @@ jobs:
           done
           set -e
           test -f OpenCADStudio.dmg
+          rm -rf dmg-staging
+
+      - name: Verify .dmg layout
+        run: |
+          MNT=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$MNT" OpenCADStudio.dmg
+          ls -la "$MNT"
+          test -d "$MNT/OpenCADStudio.app"
+          test "$(readlink "$MNT/Applications")" = /Applications
+          codesign --verify --deep --strict "$MNT/OpenCADStudio.app"
+          hdiutil detach "$MNT"
+
+      - name: Upload .dmg as workflow artifact
+        if: env.RELEASE_TAG == ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OpenCADStudio-macos-${{ matrix.arch }}-dmg
+          path: OpenCADStudio.dmg
+          if-no-files-found: error
 
       - name: Upload .dmg to release
-        if: github.event_name == 'release'
+        if: env.RELEASE_TAG != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          ASSET=OpenCADStudio-${{ github.ref_name }}-macos-arm64.dmg
+          ASSET="OpenCADStudio-${RELEASE_TAG}-macos-${ARCH}.dmg"
           mv OpenCADStudio.dmg "$ASSET"
-          gh release upload ${{ github.ref_name }} "$ASSET" --clobber --repo ${{ github.repository }}
+          gh release upload "$RELEASE_TAG" "$ASSET" --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Emit Homebrew cask sha256
-        if: github.event_name == 'release'
+        if: env.RELEASE_TAG != ''
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          # Print the values needed to bump the Homebrew cask
-          # (packaging/homebrew/open-cad-studio.rb) for this release, so the
-          # tap can be updated with a copy-paste instead of computing the
-          # digest by hand.
-          VERSION="${{ github.ref_name }}"
-          VERSION="${VERSION#v}"
-          SHA=$(shasum -a 256 OpenCADStudio-${{ github.ref_name }}-macos-arm64.dmg | awk '{print $1}')
+          VERSION="${RELEASE_TAG#v}"
+          SHA=$(shasum -a 256 "OpenCADStudio-${RELEASE_TAG}-macos-${ARCH}.dmg" | awk '{print $1}')
           {
-            echo "## Homebrew cask bump"
-            echo "Update \`packaging/homebrew/open-cad-studio.rb\`:"
+            echo "## Homebrew cask bump ($ARCH)"
+            echo "Update \`packaging/homebrew/open-cad-studio.rb\` (or run \`python3 scripts/release.py sync-homebrew --tag \"$RELEASE_TAG\" --arm-sha <arm> --intel-sha <intel>\`):"
             echo '```ruby'
             echo "  version \"$VERSION\""
             echo "  sha256 \"$SHA\""
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  build-android:
+    # Every full release carries the APK; single-platform rebuilds skip it.
+    if: inputs.target == '' || inputs.target == 'all' || inputs.target == 'android'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit || inputs.tag || github.sha }}
+          # Full history so build.rs can measure the distance from the
+          # release tag; a shallow clone would label the build `+g<hash>`.
+          fetch-depth: 0
+
+      - name: Validate package versions
+        id: version
+        shell: bash
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            git merge-base --is-ancestor "$RELEASE_TAG" HEAD
+          fi
+          python3 scripts/release.py versions --tag "$RELEASE_TAG"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --version 0.10.0 --locked
+
+      - name: Prepare the APK
+        env:
+          # The APK's version code comes from this: 2026.48.1 -> 26.48.1, as
+          # for the MSI, so every release installs over the one before.
+          APK_VERSION: ${{ steps.version.outputs.msi }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          sed -i "0,/^version = .*/s//version = \"$APK_VERSION\"/" android/Cargo.toml
+          # C++ code in the dependencies links the NDK's shared C++ runtime;
+          # the APK carries it.
+          mkdir -p android/runtime_libs/arm64-v8a
+          cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            android/runtime_libs/arm64-v8a/
+          # Releases are signed with the project's key; without it, with a
+          # throwaway one that later releases cannot update.
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; the APK is signed with a throwaway key"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.keystore" -storepass android \
+              -alias release -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Open CAD Studio"
+          fi
+
+      - name: Build
+        env:
+          CARGO_APK_RELEASE_KEYSTORE: ${{ runner.temp }}/release.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'android' }}
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          android/build-apk.sh aarch64-linux-android
+          mv target/release/apk/OpenCADStudio.apk "OpenCADStudio-${RELEASE_TAG:-dev}-android-arm64.apk"
+
+      - name: Upload APK artifact
+        if: env.RELEASE_TAG == ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OpenCADStudio-android-arm64-apk
+          path: OpenCADStudio-dev-android-arm64.apk
+          if-no-files-found: error
+
+      - name: Upload APK to release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" "OpenCADStudio-${RELEASE_TAG}-android-arm64.apk" --clobber --repo "$GITHUB_REPOSITORY"
+
+  verify:
+    needs: [build-appimage, build-snap, build-windows, build-macos, build-android]
+    # A single-platform rebuild skips the other jobs; the check still covers
+    # every asset of the release.
+    if: ${{ !cancelled() && !failure() && (github.event_name == 'release' || inputs.tag != '') }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit || inputs.tag || github.sha }}
+      - name: Verify native release assets and notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py verify-native --tag "$RELEASE_TAG"

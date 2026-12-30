@@ -5,40 +5,43 @@
 
 use super::OpenCADStudio;
 use std::path::{Path, PathBuf};
+use crate::ui::messages::RecentMsg;
 
 /// Bounds and default for how many recent files are kept.
 pub(super) const RECENT_MIN: usize = 5;
 pub(super) const RECENT_MAX: usize = 100;
-pub(super) const RECENT_DEFAULT: usize = 20;
+pub(super) use ocs_prefs::config::RECENT_DEFAULT;
 
 impl OpenCADStudio {
     /// Record a freshly opened file at the top of the recents list. Returns
     /// the background task that decodes its thumbnail.
     pub(super) fn push_recent(&mut self, path: PathBuf) -> iced::Task<crate::app::Message> {
-        self.recent_files.retain(|r| r != &path);
         self.recent_thumbs.remove(&path);
-        self.recent_files.insert(0, path);
-        let evicted = self
-            .recent_files
-            .split_off(self.recent_limit.min(self.recent_files.len()));
-        for path in &evicted {
-            self.recent_thumbs.remove(path);
+        // A pinned file keeps its place; any other goes to the top of the
+        // unpinned ones.
+        if !self.recent.recent_files[..self.recent.recent_pinned].contains(&path) {
+            self.recent.recent_files.retain(|r| r != &path);
+            self.recent.recent_files.insert(self.recent.recent_pinned, path);
         }
-        remove_cached_copies(evicted);
+        self.evict_recent();
         self.save_config();
         self.refresh_recent_thumbs()
     }
 
     /// Decode any not-yet-cached DWG preview thumbnails for the current
     /// recents on a background thread, delivering them via
-    /// [`Message::RecentThumbsLoaded`]. The synchronous version of this ran on
+    /// [`|v0| Message::Recent(RecentMsg::ThumbsLoaded(v0))`]. The synchronous version of this ran on
     /// the boot path and stalled the first frame for as long as it took to
     /// parse every recent DWG's preview — the Start page appeared seconds
     /// late. Cached per path (a `None` result is cached too); safe to call
     /// repeatedly.
     pub(super) fn refresh_recent_thumbs(&mut self) -> iced::Task<crate::app::Message> {
+        #[cfg(target_arch = "wasm32")]
+        if crate::io::host_bridge::is_embed_mode() {
+            return iced::Task::none();
+        }
         let missing: Vec<std::path::PathBuf> = self
-            .recent_files
+            .recent.recent_files
             .iter()
             .filter(|p| !self.recent_thumbs.contains_key(*p))
             .cloned()
@@ -74,7 +77,7 @@ impl OpenCADStudio {
                     }
                     thumbnails
                 },
-                crate::app::Message::RecentThumbsLoaded,
+                |v0| crate::app::Message::Recent(RecentMsg::ThumbsLoaded(v0)),
             );
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -92,31 +95,67 @@ impl OpenCADStudio {
             });
             iced::Task::perform(
                 async move { rx.await.unwrap_or_default() },
-                crate::app::Message::RecentThumbsLoaded,
+                |v0| crate::app::Message::Recent(RecentMsg::ThumbsLoaded(v0)),
             )
         }
     }
 
     /// Drop a path from the recents list (manual removal from the Start page).
     pub(super) fn remove_recent(&mut self, path: &Path) {
-        self.recent_files.retain(|r| r.as_path() != path);
+        if let Some(i) = self.recent.recent_files.iter().position(|r| r == path) {
+            self.recent.recent_files.remove(i);
+            if i < self.recent.recent_pinned {
+                self.recent.recent_pinned -= 1;
+            }
+        }
         self.recent_thumbs.remove(path);
         remove_cached_copies([path.to_path_buf()]);
+        self.save_config();
+    }
+
+    /// Drop every unpinned file from the recents list; pinned ones stay.
+    pub(super) fn clear_unpinned_recent(&mut self) {
+        let cleared = self.recent.recent_files.split_off(self.recent.recent_pinned.min(self.recent.recent_files.len()));
+        for path in &cleared {
+            self.recent_thumbs.remove(path);
+        }
+        remove_cached_copies(cleared);
         self.save_config();
     }
 
     /// Set how many recent files are kept, trim the current list to fit, and
     /// persist both.
     pub(super) fn set_recent_limit(&mut self, limit: usize) {
-        self.recent_limit = limit.clamp(RECENT_MIN, RECENT_MAX);
-        let evicted = self
-            .recent_files
-            .split_off(self.recent_limit.min(self.recent_files.len()));
+        self.recent.recent_limit = limit.clamp(RECENT_MIN, RECENT_MAX);
+        self.evict_recent();
+        self.save_config();
+    }
+
+    /// Pin a recent file (it moves to the bottom of the pinned ones), or
+    /// unpin it (it moves to the top of the unpinned ones), and persist.
+    pub(super) fn toggle_recent_pin(&mut self, path: &Path) {
+        let Some(i) = self.recent.recent_files.iter().position(|r| r == path) else {
+            return;
+        };
+        let file = self.recent.recent_files.remove(i);
+        if i < self.recent.recent_pinned {
+            self.recent.recent_pinned -= 1;
+            self.recent.recent_files.insert(self.recent.recent_pinned, file);
+        } else {
+            self.recent.recent_files.insert(self.recent.recent_pinned, file);
+            self.recent.recent_pinned += 1;
+        }
+        self.save_config();
+    }
+
+    /// Drop the unpinned files past the limit; pinned files do not count.
+    fn evict_recent(&mut self) {
+        let keep = (self.recent.recent_pinned + self.recent.recent_limit).min(self.recent.recent_files.len());
+        let evicted = self.recent.recent_files.split_off(keep);
         for path in &evicted {
             self.recent_thumbs.remove(path);
         }
         remove_cached_copies(evicted);
-        self.save_config();
     }
 }
 
@@ -125,15 +164,19 @@ fn remove_cached_copies(paths: impl IntoIterator<Item = PathBuf>) {
     let _ = paths;
 
     #[cfg(target_arch = "wasm32")]
-    for path in paths {
-        let Some(name) = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-        else {
-            continue;
-        };
-        wasm_bindgen_futures::spawn_local(async move {
-            let _ = crate::io::web_recent::remove(&name).await;
-        });
+    if !crate::io::host_bridge::is_embed_mode() {
+        for path in paths {
+            let Some(name) = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = crate::io::web_recent::remove(&name).await;
+            });
+        }
+    } else {
+        let _ = paths;
     }
 }

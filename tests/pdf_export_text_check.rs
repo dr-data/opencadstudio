@@ -8,10 +8,12 @@
 // see `emit_text`'s ops. What only an integration test can cover is that the
 // real entity -> scene.entity_wires() -> export_pdf path carries text at all,
 // per entity kind — so that is what this asserts.
-use acadrust::entities::{Dimension, DimensionLinear, Text};
-use acadrust::types::Vector3;
-use acadrust::EntityType;
-use OpenCADStudio::io::pdf_export::export_pdf;
+use document::entities::{Dimension, DimensionLinear, Text};
+use document::types::Vector3;
+use document::EntityType;
+use OpenCADStudio::output::pdf_export::{
+    export_pdf, PdfPageInput, PdfPlotOptions, PlotContent, PlotWire,
+};
 use OpenCADStudio::scene::Scene;
 
 #[test]
@@ -19,12 +21,12 @@ fn text_and_dim_reach_pdf_export() {
     let mut scene = Scene::new();
 
     let t = Text::with_value("HELLO", Vector3::new(10.0, 10.0, 0.0)).with_height(5.0);
-    let text_h = scene.add_entity(EntityType::Text(t));
+    let text_h = scene.add_entity(EntityType::Text(Box::new(t)));
 
     // A linear dimension — its measurement value is synthesized as SDF text too,
     // and dimension text is what #385 was actually filed about.
     let dim = DimensionLinear::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(40.0, 0.0, 0.0));
-    let dim_h = scene.add_entity(EntityType::Dimension(Dimension::Linear(dim)));
+    let dim_h = scene.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))));
 
     let wires = scene.entity_wires();
 
@@ -33,20 +35,16 @@ fn text_and_dim_reach_pdf_export() {
     // regression — the actual reported bug — green.
     // Tessellation names each wire after its entity handle (see the
     // `w.name.parse::<u64>()` lookup in the render pipeline).
-    let has_text = |h: acadrust::types::Handle| {
+    let has_text = |h: document::types::Handle| {
         let want = h.value().to_string();
         wires
             .iter()
             .any(|w| w.name == want && !w.text_verts.is_empty())
     };
-    assert!(
-        has_text(text_h),
-        "TEXT carries no glyph quads to the exporter"
-    );
+    assert!(has_text(text_h), "TEXT entity emitted no text glyphs");
     assert!(
         has_text(dim_h),
-        "DIMENSION carries no glyph quads to the exporter — dim text would be \
-         missing from the PDF (#385)"
+        "DIMENSION entity emitted no measurement-value text glyphs"
     );
 
     // End-to-end: the same wire set with and without text. A private temp dir
@@ -55,49 +53,50 @@ fn text_and_dim_reach_pdf_export() {
     let dir = std::env::temp_dir().join(format!("ocs385-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
+    let plot_wires: Vec<PlotWire> = wires
+        .iter()
+        .map(|w| PlotWire {
+            wire: w.clone(),
+            draw_depth: 0.0,
+        })
+        .collect();
+
     let p_text = dir.join("with_text.pdf");
-    export_pdf(
-        &wires,
-        &[],
-        &[],
-        210.0,
-        297.0,
-        0.0,
-        0.0,
-        0,
-        1.0,
-        None,
-        &p_text,
-        None,
-    )
-    .expect("export with text");
+    let mut page = PdfPageInput {
+        content: PlotContent {
+            wires: std::sync::Arc::new(plot_wires),
+            ..Default::default()
+        },
+        paper_w: 210.0,
+        paper_h: 297.0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        rotation_deg: 0,
+        content_rotation: 0.0,
+        scale: 1.0,
+        clip: None,
+        options: PdfPlotOptions::default(),
+        plot_style: None,
+        geopdf: None,
+    };
+    export_pdf(&page, &p_text).expect("export with text");
     let with_text = std::fs::read(&p_text).expect("read pdf");
     assert!(with_text.starts_with(b"%PDF"), "not a PDF");
 
-    let stripped: Vec<_> = wires
+    let stripped: Vec<_> = page
+        .content
+        .wires
         .iter()
         .cloned()
         .map(|mut w| {
-            w.text_verts.clear();
+            w.wire.text_verts.clear();
+            w.wire.searchable_text.clear();
             w
         })
         .collect();
     let p_bare = dir.join("no_text.pdf");
-    export_pdf(
-        &stripped,
-        &[],
-        &[],
-        210.0,
-        297.0,
-        0.0,
-        0.0,
-        0,
-        1.0,
-        None,
-        &p_bare,
-        None,
-    )
-    .expect("export without text");
+    page.content.wires = std::sync::Arc::new(stripped);
+    export_pdf(&page, &p_bare).expect("export without text");
     let no_text = std::fs::read(&p_bare).expect("read pdf");
 
     assert!(

@@ -1,0 +1,3 @@
+// Color tool — ribbon definition.
+
+

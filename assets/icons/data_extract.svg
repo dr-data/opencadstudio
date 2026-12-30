@@ -1,9 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="64" height="64" fill="none" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="3" y="5" width="13" height="14" rx="1" stroke="#e0e0e0" stroke-width="1.5"/>
-  <line x1="6" y1="9" x2="13" y2="9" stroke="#e0e0e0" stroke-width="1.5"/>
-  <line x1="6" y1="12" x2="13" y2="12" stroke="#e0e0e0" stroke-width="1.5"/>
-  <line x1="6" y1="15" x2="10" y2="15" stroke="#e0e0e0" stroke-width="1.5"/>
-  <line x1="17" y1="8" x2="21" y2="12" stroke="#4cc9f0" stroke-width="1.5"/>
-  <line x1="21" y1="12" x2="17" y2="16" stroke="#4cc9f0" stroke-width="1.5"/>
-  <line x1="15" y1="12" x2="21" y2="12" stroke="#4cc9f0" stroke-width="1.5"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter"><defs><mask id="m1" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16"><path d="M0 0H16V16H0Z" fill="#fff"/><path d="M9 9H15V15H9Z" fill="#000"/></mask></defs><g mask="url(#m1)"><path d="M1.5 1.5H11.5V10.5H1.5Z" fill="none" stroke="#ffffff"/><path d="M5.5 1.5L5.5 10.5" fill="none" stroke="#ffffff"/><path d="M1.5 4.5L11.5 4.5" fill="none" stroke="#ffffff"/><path d="M1.5 7.5L11.5 7.5" fill="none" stroke="#ffffff"/></g><path d="M10.5 14.5L14.5 10.5" fill="none" stroke="#4a9eff"/><path d="M11.5 10.5L14.5 10.5L14.5 13.5" fill="none" stroke="#4a9eff"/></svg>

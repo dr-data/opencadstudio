@@ -1,0 +1,109 @@
+name: Publish to WinGet
+
+# After the Release workflow has built and uploaded the installers. A
+# `release: published` trigger would run before the MSI files exist, and
+# twice per release together with this one.
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (leave empty for latest)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winget-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: windows-latest
+    steps:
+      - name: Resolve release tag
+        id: resolve-tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          # A release-triggered run's head branch is the release tag; a
+          # dispatched rebuild runs on main and publishes the latest release.
+          TAG="${INPUT_TAG:-$HEAD_BRANCH}"
+          if [[ ! "$TAG" =~ ^v[0-9] ]]; then
+            TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          fi
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = "true" ]; then
+            echo "$TAG is a pre-release; WinGet gets stable releases only." >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Target release tag: $TAG"
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.resolve-tag.outputs.tag }}
+
+      - name: Compute package versions
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: |
+          python3 scripts/release.py versions --tag "$RELEASE_TAG"
+
+      - name: Check WINGET_TOKEN
+        id: check-token
+        shell: bash
+        run: |
+          if [ -z "$WINGET_TOKEN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "### WinGet Publish: Skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "WINGET_TOKEN secret is not configured." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Check the winget-pkgs fork
+        id: check-fork
+        if: steps.check-token.outputs.configured == 'true' && steps.resolve-tag.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          # komac pushes the manifest branch to <token owner>/winget-pkgs and
+          # opens the pull request from there, so that fork has to exist.
+          owner="$(gh api user --jq .login)"
+          if gh api "repos/$owner/winget-pkgs" --silent 2>/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "### WinGet Publish: Skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "There is no \`$owner/winget-pkgs\` fork of microsoft/winget-pkgs. Fork it once under \`$owner\` and re-run this workflow." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::$owner/winget-pkgs does not exist; fork microsoft/winget-pkgs to publish to WinGet."
+          fi
+
+      - name: Publish to WinGet with run-komac
+        if: steps.check-fork.outputs.exists == 'true'
+        uses: michidk/run-komac@b5627eaf2c8b839aa3be7580be1e2e5b72c13f91 # v2
+        with:
+          args: >-
+            update HakanSeven.OpenCADStudio
+            --version ${{ steps.version.outputs.msi }}
+            --urls
+            https://github.com/${{ github.repository }}/releases/download/${{ steps.version.outputs.tag }}/OpenCADStudio-${{ steps.version.outputs.tag }}-windows-x86_64-installer.msi
+            https://github.com/${{ github.repository }}/releases/download/${{ steps.version.outputs.tag }}/OpenCADStudio-${{ steps.version.outputs.tag }}-windows-arm64-installer.msi
+            --submit
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}

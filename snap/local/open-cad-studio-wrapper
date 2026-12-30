@@ -1,0 +1,40 @@
+#!/bin/sh
+
+export XKB_CONFIG_ROOT="$SNAP/usr/share/X11/xkb"
+# ipptool reads its test files (get-printer-attributes.test) from here.
+export CUPS_DATADIR="$SNAP/usr/share/cups"
+
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    case "$WAYLAND_DISPLAY" in
+        /*) wayland_socket="$WAYLAND_DISPLAY" ;;
+        *)
+            wayland_socket="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+            host_socket="${XDG_RUNTIME_DIR%/*}/$WAYLAND_DISPLAY"
+            if [ ! -S "$wayland_socket" ] && [ -S "$host_socket" ]; then
+                WAYLAND_DISPLAY="$host_socket"
+                export WAYLAND_DISPLAY
+                wayland_socket="$host_socket"
+            fi
+            ;;
+    esac
+    [ -S "$wayland_socket" ] || unset WAYLAND_DISPLAY
+fi
+
+# Wayland pointer images come from an Xcursor theme on the client side and the
+# core22 base has none; use the themes from the icon-themes content snap. A
+# theme that only exists on the host (or the unset "default") is not visible
+# in here, so fall back to one that is.
+icons="$SNAP/data-dir/icons"
+if [ -d "$icons" ]; then
+    export XCURSOR_PATH="$icons"
+    if [ ! -d "$icons/${XCURSOR_THEME:-default}/cursors" ]; then
+        for theme in Yaru Adwaita DMZ-White; do
+            if [ -d "$icons/$theme/cursors" ]; then
+                export XCURSOR_THEME="$theme"
+                break
+            fi
+        done
+    fi
+fi
+
+exec "$@"
